@@ -122,16 +122,10 @@ class CryptoTab(BaseTab):
         check(line1, "记住密码", self.remember).pack(side="left")
         line2 = tk.Frame(opts, bg=theme.CARD)
         line2.pack(fill="x", pady=(5, 0))
-        self.hide_orig = tk.BooleanVar(
-            value=bool(self.app.config.get("crypto", "hide_original", True))
-        )
-        check(line2, "加密后隐藏原文件", self.hide_orig).pack(side="left")
-        line3 = tk.Frame(opts, bg=theme.CARD)
-        line3.pack(fill="x", pady=(5, 0))
         self.keep_enc = tk.BooleanVar(
             value=bool(self.app.config.get("crypto", "keep_encrypted", False))
         )
-        check(line3, "解密后保留加密件", self.keep_enc).pack(side="left")
+        check(line2, "解密后保留加密件", self.keep_enc).pack(side="left")
 
         tk.Frame(inner, height=1, bg=theme.BORDER).pack(fill="x", pady=10)
 
@@ -143,7 +137,7 @@ class CryptoTab(BaseTab):
             fill="x", pady=(6, 0)
         )
         hint = theme.label(
-            inner, "加密件按原目录结构存放；隐藏的原文件可在解密后自动恢复。",
+            inner, "加密后原文件隐藏、解密后回到原位置并恢复显示。",
             bg=theme.CARD, fg=theme.FAINT, size=8, wraplength=200, justify="left",
         )
         hint.pack(anchor="w", pady=(7, 0))
@@ -270,16 +264,16 @@ class CryptoTab(BaseTab):
         if not target:
             self.info("未选择加密文件的存放目录，已取消。")
             return
-        hide = bool(self.hide_orig.get())
-        tail = "原文件将被隐藏（不删除）" if hide else "原文件将被删除"
+        hide = True
         if not self.confirm(
             "确认加密",
             f"将加密 {len(self.paths)} 个条目（目录会递归处理）。\n\n"
-            f"加密件存放：{target}\n{tail}。\n继续吗？",
+            f"加密件存放：{target}\n"
+            "原文件保留在原处并设为隐藏（不删除），解密后回到原位置并恢复可见。\n继续吗？",
         ):
             return
         self._save_secret(pwd)
-        self.app.config.set("crypto", "hide_original", hide)
+        self.app.config.set("crypto", "hide_original", True)
         self.app.config.set("crypto", "keep_encrypted", bool(self.keep_enc.get()))
         self.app.config.save()
         self.stop_event.clear()

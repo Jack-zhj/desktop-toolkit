@@ -401,6 +401,51 @@ def test_crypto_vault_skips_own_store():
         assert enc1.is_file()
 
 
+def test_crypto_vault_reencrypt_skipped():
+    """已加密且尚未还原（隐藏中）的文件不会被再加密一份。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "keep.txt"
+        f.write_text("data", encoding="utf-8")
+        store = root / "vault"
+
+        first = crypto_vault.encrypt_paths([f], "pwd123456", store)
+        assert len(first.ok) == 1, first.failed
+        again = crypto_vault.encrypt_paths([f], "pwd123456", store)
+        assert not again.ok, "隐藏中的原件被重复加密了"
+        assert again.skipped and "已加密" in again.skipped[0][1]
+        assert not (store / "keep.txt (2).dctf").exists()
+
+        # 一次解密就能回到原路径并可见，且不残留副本
+        res = crypto_vault.decrypt_paths([store], "pwd123456")
+        assert len(res.ok) == 1 and not res.failed, res.failed
+        assert f.read_text("utf-8") == "data"
+        assert not winattr.is_hidden(f), "解密后原文件仍是隐藏的"
+
+
+def test_crypto_vault_decrypt_always_visible():
+    """加密前本来就是隐藏的文件，解密后也必须可见。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "was_hidden.txt"
+        f.write_text("秘密", encoding="utf-8")
+        assert winattr.set_hidden(f, True)
+        store = root / "vault"
+
+        res = crypto_vault.encrypt_paths([f], "pwd123456", store)
+        assert len(res.ok) == 1, res.failed
+        assert winattr.is_hidden(f)
+
+        res2 = crypto_vault.decrypt_paths([store / "was_hidden.txt.dctf"], "pwd123456")
+        assert len(res2.ok) == 1, res2.failed
+        assert f.read_text("utf-8") == "秘密"
+        assert not winattr.is_hidden(f), "解密不该把原文件重新设成隐藏"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0

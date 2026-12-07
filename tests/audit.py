@@ -488,7 +488,6 @@ def main() -> int:
         tab._refresh_list()
         tab.pwd.set("abc123456")
         tab.pwd2.set("abc123456")
-        tab.hide_orig.set(True)
         tab._encrypt()
         wait_idle(40)
     finally:
@@ -509,6 +508,10 @@ def main() -> int:
         ok("加密后原文件保留在原路径并设为隐藏")
     else:
         bad(f"原文件未正确隐藏：exists={origin.exists()}")
+    if not hasattr(tab, "hide_orig"):
+        ok("「加密后隐藏原文件」不再是可选项，隐藏行为固定")
+    else:
+        bad("加密页仍保留「加密后隐藏原文件」开关")
 
     # 3) 第二次加密不再询问（沿用已记住的目录）
     second = src_dir / "second.txt"

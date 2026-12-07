@@ -6,7 +6,11 @@
 
 索引（解密时据此还原）：
     ``%LOCALAPPDATA%\\DeskTool\\journals\\crypto_index.json``
-    ``{加密文件绝对路径: {"origin": 原路径, "hidden": 原文件本来是隐藏的吗}}``
+    ``{加密文件绝对路径: {"origin": 原路径, "hidden": 加密前的可见性（仅供参考）}}``
+
+可见性规则（单向）：
+    加密 → 原文件隐藏（不删除）
+    解密 → 写回原路径，并**一律清掉隐藏位**（无论加密前它是不是隐藏的）
 
 索引丢失（换机器、清了 AppData）时退回默认规则：解密到加密文件同目录、
 去掉 ``.dctf`` 后缀，相当于普通的「就地解密」。
@@ -58,7 +62,7 @@ def _save(table: dict[str, dict]) -> None:
         pass
 
 
-def remember(enc: Path, origin: Path, *, was_hidden: bool) -> None:
+def remember(enc: Path, origin: Path, *, was_hidden: bool = False) -> None:
     """记录「加密文件 → 原文件」的对应关系。"""
     with _lock:
         table = _load()
@@ -67,7 +71,7 @@ def remember(enc: Path, origin: Path, *, was_hidden: bool) -> None:
 
 
 def origin_of(enc: Path) -> tuple[Path, bool] | None:
-    """查加密文件对应的原路径与原始隐藏状态。"""
+    """查加密文件对应的原路径与加密前的可见性（后者仅供参考）。"""
     with _lock:
         item = _load().get(_key(enc))
     if not isinstance(item, dict) or not item.get("origin"):
@@ -80,6 +84,20 @@ def forget(enc: Path) -> None:
         table = _load()
         if table.pop(_key(enc), None) is not None:
             _save(table)
+
+
+def _encrypted_origin_keys() -> set[str]:
+    """一次性取出「还有密文存在」的原文件路径集合，避免在循环里反复读索引。"""
+    with _lock:
+        table = _load()
+    keys: set[str] = set()
+    for enc_key, item in table.items():
+        if not isinstance(item, dict):
+            continue
+        origin = str(item.get("origin", ""))
+        if origin and Path(enc_key).exists():
+            keys.add(_key(origin))
+    return keys
 
 
 def prune_index() -> int:
@@ -150,8 +168,10 @@ def encrypt_paths(
 ) -> CryptoResult:
     """加密到 out_dir：保留源目录的相对结构，原文件隐藏（或按需删除）。
 
-    hide_original=True  原文件保留在原处、加隐藏属性（解密可原地还原）
+    hide_original=True  原文件保留在原处、加隐藏属性（界面固定用这一支）
     hide_original=False 原文件删除，解密时按索引写回原路径
+
+    两种情况解密后都会恢复可见（见 decrypt_paths）。
     """
     res = CryptoResult()
     target_root = Path(out_dir)
@@ -162,6 +182,7 @@ def encrypt_paths(
 
     prune_index()
     items = _iter_sources(paths, exclude=target_root)
+    known = _encrypted_origin_keys()
     total = len(items)
     for idx, (src, rel) in enumerate(items, 1):
         if should_stop and should_stop():
@@ -171,17 +192,20 @@ def encrypt_paths(
         if src.suffix.lower() == dctf.SUFFIX:
             res.skipped.append((src, "已是加密文件"))
             continue
+        if winattr.is_hidden(src) and _key(src) in known:
+            # 上一轮加密留下的隐藏原件，再加密只会多出一份重复密文
+            res.skipped.append((src, "已加密过且尚未还原，跳过"))
+            continue
         try:
             size = src.stat().st_size
             dst = unique_path(target_root / rel.parent / (rel.name + dctf.SUFFIX))
-            was_hidden = winattr.is_hidden(src)
             dctf.encrypt_file(src, password, out=dst, keep_original=True)
             if hide_original:
                 winattr.set_hidden(src, True)
             else:
                 src.unlink()
             winattr.notify_shell(src.parent)
-            remember(dst, src, was_hidden=was_hidden)
+            remember(dst, src)
             res.ok.append(src)
             res.outs.append((src, dst))
             res.bytes_done += size
@@ -193,22 +217,22 @@ def encrypt_paths(
 
 
 # ---------------------------------------------------------------- 解密
-def _restore_target(enc: Path) -> tuple[Path, bool]:
-    """决定解密写到哪，返回 (目标路径, 是否需要还原成隐藏)。"""
+def _restore_target(enc: Path) -> Path:
+    """决定解密写到哪：优先回到加密前的原路径。"""
     info = origin_of(enc)
     if info:
-        origin, was_hidden = info
+        origin, _was_hidden = info
         if origin.parent.is_dir() and not origin.is_dir():
-            # 原位置还留着我们隐藏的原件 → 直接恢复；否则说明用户后来建了同名文件，另存一份
+            # 原位置还留着我们隐藏的原件 → 直接覆盖；否则说明用户后来建了同名文件，另存一份
             if not origin.exists() or winattr.is_hidden(origin):
-                return origin, was_hidden
-            return unique_path(origin), was_hidden
+                return origin
+            return unique_path(origin)
     fallback = (
         enc.with_suffix("")
         if enc.suffix.lower() == dctf.SUFFIX
         else enc.with_name(enc.name + ".dec")
     )
-    return (fallback if not fallback.exists() else unique_path(fallback)), False
+    return fallback if not fallback.exists() else unique_path(fallback)
 
 
 def decrypt_paths(
@@ -219,7 +243,7 @@ def decrypt_paths(
     on_progress=None,
     should_stop=None,
 ) -> CryptoResult:
-    """解密：优先还原到加密前的原路径，并把原文件恢复为可见。
+    """解密：还原到加密前的原路径，并**一律恢复为可见**（不保留隐藏属性）。
 
     keep_encrypted=True 保留 .dctf 文件；否则还原成功后删除它（还原语义）。
     """
@@ -234,7 +258,7 @@ def decrypt_paths(
         try:
             size = enc.stat().st_size
             plain = dctf.decrypt_bytes(enc.read_bytes(), password)
-            dst, restore_hidden = _restore_target(enc)
+            dst = _restore_target(enc)
             dst.parent.mkdir(parents=True, exist_ok=True)
             if dst.exists():
                 # 覆盖隐藏件/只读件前先放开这两个属性，否则写入会失败
@@ -244,7 +268,8 @@ def decrypt_paths(
                     if cleaned != attrs:
                         winattr.set_attributes(dst, cleaned)
             dst.write_bytes(plain)
-            winattr.set_hidden(dst, restore_hidden)
+            # 解密结果一律可见：即使加密前它是隐藏的，也不还原隐藏位
+            winattr.set_hidden(dst, False)
             winattr.notify_shell(dst)
             if not keep_encrypted:
                 enc.unlink()
