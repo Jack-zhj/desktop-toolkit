@@ -38,6 +38,7 @@ from desktool.ui.app import App  # noqa: E402
 from desktool.ui import fileops  # noqa: E402
 from desktool.ui.widgets import Row, TreeTable  # noqa: E402
 from desktool.services import sysinfo  # noqa: E402
+from desktool.core import winattr  # noqa: E402
 
 FAIL: list[str] = []
 OK: list[str] = []
@@ -467,32 +468,98 @@ def main() -> int:
     else:
         bad(f"网络测试无有效输出：{text[:60]!r}")
 
-    # ---------------- 文档加密（真实往返）
+    # ---------------- 文档加密（集中存放 + 原文件隐藏 + 解密还原）
     print("\n[9] 文档加密")
     app.goto("crypto")
     pump()
     tab = app._tabs["crypto"]
-    vault = Path(tempfile.mkdtemp(prefix="audit_vault_"))
-    (vault / "secret.txt").write_text("机密内容 12345", encoding="utf-8")
-    tab.paths = [vault / "secret.txt"]
-    tab._refresh_list()
-    tab.pwd.set("abc123456")
-    tab.pwd2.set("abc123456")
-    tab._encrypt()
-    wait_idle(40)
-    enc = vault / "secret.txt.dctf"
-    if enc.exists():
-        ok(f"加密成功（{enc.stat().st_size} 字节）")
+    src_dir = Path(tempfile.mkdtemp(prefix="audit_src_"))
+    store = Path(tempfile.mkdtemp(prefix="audit_store_"))
+    origin = src_dir / "secret.txt"
+    origin.write_text("机密内容 12345", encoding="utf-8")
+
+    # 1) 首次加密必须询问存放目录，并把选择记住
+    app.config.set("crypto", "target_dir", "")
+    asked: list[int] = []
+    real_ask = filedialog.askdirectory
+    filedialog.askdirectory = lambda *a, **k: (asked.append(1), str(store))[1]
+    try:
+        tab.paths = [origin]
+        tab._refresh_list()
+        tab.pwd.set("abc123456")
+        tab.pwd2.set("abc123456")
+        tab.hide_orig.set(True)
+        tab._encrypt()
+        wait_idle(40)
+    finally:
+        filedialog.askdirectory = real_ask
+
+    enc = store / "secret.txt.dctf"
+    if asked and enc.is_file():
+        ok(f"首次加密询问存放目录，产物落在所选目录（{enc.stat().st_size} 字节）")
     else:
-        bad("加密未生成 .dctf 文件")
+        bad(f"首次加密未按所选目录存放：asked={len(asked)} enc={enc.exists()}")
+    if str(app.config.get("crypto", "target_dir", "")) == str(store):
+        ok("存放目录已写入配置")
+    else:
+        bad("存放目录没有记住")
+
+    # 2) 原文件应仍在原处但被隐藏
+    if origin.exists() and winattr.is_hidden(origin):
+        ok("加密后原文件保留在原路径并设为隐藏")
+    else:
+        bad(f"原文件未正确隐藏：exists={origin.exists()}")
+
+    # 3) 第二次加密不再询问（沿用已记住的目录）
+    second = src_dir / "second.txt"
+    second.write_text("第二份", encoding="utf-8")
+    asked.clear()
+    filedialog.askdirectory = lambda *a, **k: (asked.append(1), str(store))[1]
+    try:
+        tab.paths = [second]
+        tab._refresh_list()
+        tab._encrypt()
+        wait_idle(40)
+    finally:
+        filedialog.askdirectory = real_ask
+    if not asked and (store / "second.txt.dctf").is_file():
+        ok("再次加密直接沿用已存目录，不再弹选择框")
+    else:
+        bad(f"第二次加密仍询问了目录（asked={len(asked)}）")
+
+    # 4) 解密：还原到原路径、恢复可见、按默认语义删除加密件
     tab.paths = [enc]
     tab._refresh_list()
     tab._decrypt()
     wait_idle(40)
-    if (vault / "secret.txt").exists() and "机密内容" in (vault / "secret.txt").read_text("utf-8"):
-        ok("解密还原成功")
+    text = origin.read_text("utf-8") if origin.exists() else ""
+    if text == "机密内容 12345" and not winattr.is_hidden(origin):
+        ok("解密还原到原路径并恢复可见")
     else:
-        bad("解密未还原原文件")
+        bad(f"解密未正确还原：exists={origin.exists()} hidden={winattr.is_hidden(origin)} text={text[:20]!r}")
+    if not enc.exists():
+        ok("还原后加密件按默认语义删除")
+    else:
+        bad("还原后加密件仍在（默认应删除）")
+
+    # 5) 保留加密件的选项要生效
+    third = src_dir / "third.txt"
+    third.write_text("第三份", encoding="utf-8")
+    tab.paths = [third]
+    tab._refresh_list()
+    tab.keep_enc.set(True)
+    tab._encrypt()
+    wait_idle(40)
+    enc3 = store / "third.txt.dctf"
+    tab.paths = [enc3]
+    tab._refresh_list()
+    tab._decrypt()
+    wait_idle(40)
+    if enc3.is_file() and third.exists():
+        ok("勾选「解密后保留加密件」时 .dctf 被保留")
+    else:
+        bad(f"保留加密件选项未生效：enc={enc3.exists()} origin={third.exists()}")
+    tab.keep_enc.set(False)
 
     # ---------------- 界面稳定（防闪动）
     print("\n[10] 界面稳定（防闪动）")

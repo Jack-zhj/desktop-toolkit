@@ -124,3 +124,5 @@ class CryptoResult:
     ok: list[Path] = field(default_factory=list)
     failed: list[tuple[Path, str]] = field(default_factory=list)
     bytes_done: int = 0
+    outs: list[tuple[Path, Path]] = field(default_factory=list)      # (源文件, 结果文件)
+    skipped: list[tuple[Path, str]] = field(default_factory=list)    # (文件, 跳过原因)

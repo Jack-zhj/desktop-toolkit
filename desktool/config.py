@@ -39,6 +39,12 @@ DEFAULTS: dict[str, Any] = {
     "cleaner": {
         "to_recycle": False,  # 默认直删（临时文件进回收站没意义）
     },
+    # 文档加密：存放目录第一次加密时询问，之后沿用
+    "crypto": {
+        "target_dir": "",          # 加密件集中存放目录（空 = 还没问过）
+        "hide_original": True,     # 加密后隐藏原文件（不删除）
+        "keep_encrypted": False,   # 解密还原后是否保留 .dctf
+    },
     # 界面
     "ui": {
         "window": "1200x780",

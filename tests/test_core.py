@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from desktool.core import dctf, dpapi, safe_delete, scanner, uninstaller
+from desktool.core import crypto_vault, dctf, dpapi, safe_delete, scanner, uninstaller, winattr
 from desktool.core.models import InstalledApp
 from desktool.core.organizer import Organizer, OrganizeOptions, category_of
 from desktool.paths import human_size, is_admin, program_files, user_profile
@@ -281,6 +281,124 @@ def test_uninstall_dirs_collapse():
         )
         dirs, skipped = uninstaller.install_dirs_of(app)
         assert dirs == [root], (dirs, skipped)
+
+
+def test_winattr_hidden():
+    """隐藏属性可反复开关，且不破坏只读等其它属性位。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "h.txt"
+        p.write_text("x", encoding="utf-8")
+        assert winattr.is_hidden(p) is False
+        assert winattr.set_hidden(p, True)
+        assert winattr.is_hidden(p) is True
+        # 再设一次不应报错，也不该把属性搞乱
+        assert winattr.set_hidden(p, True)
+        winattr.set_attributes(p, winattr.FILE_ATTRIBUTE_READONLY)
+        winattr.set_hidden(p, True)
+        attrs = winattr.get_attributes(p)
+        assert attrs & winattr.FILE_ATTRIBUTE_READONLY, "隐藏操作把只读位弄丢了"
+        assert attrs & winattr.FILE_ATTRIBUTE_HIDDEN
+        assert winattr.set_hidden(p, False)
+        attrs = winattr.get_attributes(p)
+        assert not attrs & winattr.FILE_ATTRIBUTE_HIDDEN
+        assert attrs & winattr.FILE_ATTRIBUTE_READONLY
+        winattr.set_attributes(p, 0x80)  # 恢复正常属性，便于临时目录清理
+        # 不存在的文件不该抛异常
+        assert winattr.is_hidden(Path(td) / "nope.txt") is False
+
+
+def test_crypto_vault_roundtrip():
+    """加密到指定目录 + 原文件隐藏 + 解密还原原路径并恢复可见。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src = root / "docs"
+        (src / "sub").mkdir(parents=True)
+        a = src / "报告.txt"
+        b = src / "sub" / "b.txt"
+        a.write_text("机密 A", encoding="utf-8")
+        b.write_text("机密 B", encoding="utf-8")
+        store = root / "vault"
+
+        res = crypto_vault.encrypt_paths([src], "pwd123456", store)
+        assert len(res.ok) == 2 and not res.failed, res.failed
+        # 保留相对目录结构
+        assert (store / "报告.txt.dctf").is_file()
+        assert (store / "sub" / "b.txt.dctf").is_file()
+        # 原文件还在，只是被隐藏了
+        assert a.exists() and winattr.is_hidden(a)
+        assert b.exists() and winattr.is_hidden(b)
+        # 密文里不该出现明文
+        assert "机密 A".encode() not in (store / "报告.txt.dctf").read_bytes()
+        # 索引记下了原路径
+        origin, _ = crypto_vault.origin_of(store / "报告.txt.dctf")
+        assert origin == a
+
+        res2 = crypto_vault.decrypt_paths([store], "pwd123456")
+        assert len(res2.ok) == 2 and not res2.failed, res2.failed
+        # 回到原路径、恢复可见、加密件按还原语义删掉
+        assert a.read_text("utf-8") == "机密 A"
+        assert not winattr.is_hidden(a)
+        assert not (store / "报告.txt.dctf").exists()
+        assert b.read_text("utf-8") == "机密 B"
+
+
+def test_crypto_vault_delete_mode():
+    """选择删除原文件时，解密仍按索引写回原路径。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "note.txt"
+        f.write_text("原始内容", encoding="utf-8")
+        store = root / "vault"
+
+        res = crypto_vault.encrypt_paths([f], "pwd123456", store, hide_original=False)
+        assert len(res.ok) == 1, res.failed
+        assert not f.exists(), "删除模式下原文件应被移除"
+        enc = store / "note.txt.dctf"
+        assert enc.is_file()
+
+        res2 = crypto_vault.decrypt_paths([enc], "pwd123456")
+        assert len(res2.ok) == 1, res2.failed
+        assert f.read_text("utf-8") == "原始内容"
+        assert not winattr.is_hidden(f)
+
+
+def test_crypto_vault_without_index():
+    """索引丢失（换机器/清了 AppData）时退回就地解密，去掉 .dctf。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        plain = root / "plain.txt"
+        plain.write_text("fallback", encoding="utf-8")
+        enc = dctf.encrypt_file(plain, "pwd123456")
+        plain.unlink()  # 假装这是别处拷来的加密件，本机没有索引
+
+        res = crypto_vault.decrypt_paths([enc], "pwd123456")
+        assert len(res.ok) == 1, res.failed
+        assert (root / "plain.txt").read_text("utf-8") == "fallback"
+
+
+def test_crypto_vault_skips_own_store():
+    """存放目录自身被选中时，不会把里面的加密产物再加密一遍。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "a.txt"
+        f.write_text("data", encoding="utf-8")
+        store = root / "vault"
+        crypto_vault.encrypt_paths([f], "pwd123456", store)
+        enc1 = store / "a.txt.dctf"
+        assert enc1.is_file()
+
+        res = crypto_vault.encrypt_paths([store], "pwd123456", store)
+        assert not res.ok, "存放目录内的加密件不该被再次加密"
+        assert not (store / "a.txt.dctf.dctf").exists()
+        assert enc1.is_file()
 
 
 if __name__ == "__main__":

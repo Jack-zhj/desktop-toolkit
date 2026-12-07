@@ -104,32 +104,50 @@ def _out_name(path: Path, decrypt: bool) -> Path:
     return path.with_name(path.name + SUFFIX)
 
 
-def encrypt_file(path: Path, password: str, *, keep_original: bool = True) -> Path:
+def encrypt_file(
+    path: Path, password: str, *, keep_original: bool = True, out: Path | None = None
+) -> Path:
+    """加密单个文件。
+
+    out 为空时写到同目录（追加 .dctf）；指定 out 时按调用方给的路径写，
+    目录不存在会自动创建（加密文件集中存放时用）。
+    """
     p = Path(path)
     size = p.stat().st_size
     if size > MAX_INMEMORY:
         raise ValueError(f"文件过大（{size} 字节），请分卷处理")
     blob = encrypt_bytes(p.read_bytes(), password)
-    out = _out_name(p, decrypt=False)
-    if out.exists():
-        out = out.with_name(out.name + ".2")
-    out.write_bytes(blob)
+    if out is None:
+        target = _out_name(p, decrypt=False)
+        if target.exists():
+            target = target.with_name(target.name + ".2")
+    else:
+        target = Path(out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(blob)
     if not keep_original:
         p.unlink()
-    return out
+    return target
 
 
-def decrypt_file(path: Path, password: str, *, keep_original: bool = True) -> Path:
+def decrypt_file(
+    path: Path, password: str, *, keep_original: bool = True, out: Path | None = None
+) -> Path:
+    """解密单个文件；out 指定还原目标（如原路径），空则写到同目录。"""
     p = Path(path)
     blob = p.read_bytes()
     plain = decrypt_bytes(blob, password)
-    out = _out_name(p, decrypt=True)
-    if out.exists():
-        out = out.with_name(out.name + ".2")
-    out.write_bytes(plain)
+    if out is None:
+        target = _out_name(p, decrypt=True)
+        if target.exists():
+            target = target.with_name(target.name + ".2")
+    else:
+        target = Path(out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(plain)
     if not keep_original:
         p.unlink()
-    return out
+    return target
 
 
 def encrypt_tree(  # noqa: C901

@@ -1,12 +1,16 @@
-"""文档加解密 —— DCTF v2（PBKDF2 + AES-256-GCM），密码用 DPAPI 记住。"""
+"""文档加解密 —— DCTF v2（PBKDF2 + AES-256-GCM），密码用 DPAPI 记住。
+
+加密件统一存到用户选定的「存放目录」（首次询问一次，之后沿用）；
+加密后原文件设为隐藏而非删除，解密时按索引还原回原路径并恢复可见。
+"""
 from __future__ import annotations
 
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from ...core import dctf, dpapi
-from ...paths import human_size
+from ...core import crypto_vault, dpapi, winattr
+from ...paths import documents_dir, human_size
 from .. import theme
 from ..base import BaseTab
 from ..widgets import check
@@ -17,7 +21,7 @@ SECRET_KEY = "docvault"
 class CryptoTab(BaseTab):
     title = "文档加密"
     key = "crypto"
-    subtitle = "PBKDF2-HMAC-SHA256(20 万次) + AES-256-GCM，密码错或文件被改都会校验失败；旧格式仍可解密。"
+    subtitle = "PBKDF2-HMAC-SHA256(20 万次) + AES-256-GCM；加密件集中存放，原文件隐藏，解密按原路径还原。"
 
     def build(self) -> None:
         self.paths: list[Path] = []
@@ -63,12 +67,26 @@ class CryptoTab(BaseTab):
         lb_box.columnconfigure(0, weight=1)
 
         crow = tk.Frame(left, bg=theme.CARD)
-        crow.pack(fill="x", padx=14, pady=(0, 10))
+        crow.pack(fill="x", padx=14, pady=(0, 8))
         ttk.Button(crow, text="清空列表", style="CardGhost.TButton", command=self._clear_list).pack(
             side="right"
         )
         self.count_label = theme.label(crow, "还没有选择文件", bg=theme.CARD, fg=theme.MUTED, size=9)
         self.count_label.pack(side="left")
+
+        # 存放位置放在左栏底部：一行放得下，长路径也能完整显示
+        srow = tk.Frame(left, bg=theme.CARD)
+        srow.pack(fill="x", padx=14, pady=(0, 10))
+        theme.label(srow, "加密文件存到", bg=theme.CARD, fg=theme.MUTED, size=9).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(
+            srow, text="更改", width=5, style="CardGhost.TButton", command=self._choose_target
+        ).pack(side="right", padx=(8, 0))
+        self.target_var = tk.StringVar(value=self._target_display())
+        ttk.Entry(srow, textvariable=self.target_var, state="readonly").pack(
+            side="left", fill="x", expand=True
+        )
 
         # ---- 右：密码与操作
         right = tk.Frame(
@@ -78,8 +96,9 @@ class CryptoTab(BaseTab):
         inner = tk.Frame(right, bg=theme.CARD)
         inner.pack(fill="both", expand=True, padx=16, pady=12)
 
+        # 密码
         head = tk.Frame(inner, bg=theme.CARD)
-        head.pack(fill="x", pady=(0, 8))
+        head.pack(fill="x", pady=(0, 6))
         theme.label(head, "加密密码", bg=theme.CARD, size=9, weight="bold").pack(side="left")
         theme.label(head, "至少 6 位", bg=theme.CARD, fg=theme.FAINT, size=8).pack(side="right")
 
@@ -87,13 +106,14 @@ class CryptoTab(BaseTab):
         self.pwd_entry = ttk.Entry(inner, textvariable=self.pwd, show="●")
         self.pwd_entry.pack(fill="x")
         theme.label(inner, "确认密码", bg=theme.CARD, fg=theme.MUTED, size=8).pack(
-            anchor="w", pady=(10, 4)
+            anchor="w", pady=(8, 3)
         )
         self.pwd2 = tk.StringVar(value=self.pwd.get())
         ttk.Entry(inner, textvariable=self.pwd2, show="●").pack(fill="x")
 
+        # 选项
         opts = tk.Frame(inner, bg=theme.CARD)
-        opts.pack(fill="x", pady=(10, 0))
+        opts.pack(fill="x", pady=(9, 0))
         line1 = tk.Frame(opts, bg=theme.CARD)
         line1.pack(fill="x")
         self.show_pwd = tk.BooleanVar(value=False)
@@ -101,11 +121,19 @@ class CryptoTab(BaseTab):
         self.remember = tk.BooleanVar(value=bool(self.pwd.get()))
         check(line1, "记住密码", self.remember).pack(side="left")
         line2 = tk.Frame(opts, bg=theme.CARD)
-        line2.pack(fill="x", pady=(6, 0))
-        self.keep_orig = tk.BooleanVar(value=True)
-        check(line2, "保留原文件（另存加密副本）", self.keep_orig).pack(side="left")
+        line2.pack(fill="x", pady=(5, 0))
+        self.hide_orig = tk.BooleanVar(
+            value=bool(self.app.config.get("crypto", "hide_original", True))
+        )
+        check(line2, "加密后隐藏原文件", self.hide_orig).pack(side="left")
+        line3 = tk.Frame(opts, bg=theme.CARD)
+        line3.pack(fill="x", pady=(5, 0))
+        self.keep_enc = tk.BooleanVar(
+            value=bool(self.app.config.get("crypto", "keep_encrypted", False))
+        )
+        check(line3, "解密后保留加密件", self.keep_enc).pack(side="left")
 
-        tk.Frame(inner, height=1, bg=theme.BORDER).pack(fill="x", pady=12)
+        tk.Frame(inner, height=1, bg=theme.BORDER).pack(fill="x", pady=10)
 
         ttk.Button(inner, text="加密选中", style="Primary.TButton", command=self._encrypt).pack(
             fill="x"
@@ -115,13 +143,13 @@ class CryptoTab(BaseTab):
             fill="x", pady=(6, 0)
         )
         hint = theme.label(
-            inner, "加密后追加 .dctf 后缀；选目录会递归处理。",
+            inner, "加密件按原目录结构存放；隐藏的原文件可在解密后自动恢复。",
             bg=theme.CARD, fg=theme.FAINT, size=8, wraplength=200, justify="left",
         )
-        hint.pack(anchor="w", pady=(8, 0))
+        hint.pack(anchor="w", pady=(7, 0))
         inner.bind("<Configure>", lambda e: hint.configure(wraplength=max(120, e.width - 4)))
 
-        # ---- 右下：处理记录
+        # ---- 下：处理记录
         log_card = tk.Frame(body, bg=theme.CARD, highlightthickness=1, highlightbackground=theme.BORDER)
         log_card.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
         head = tk.Frame(log_card, bg=theme.CARD)
@@ -138,6 +166,35 @@ class CryptoTab(BaseTab):
         self.log_box.pack(fill="both", expand=True, padx=2, pady=(0, 6))
         self.log_box.configure(state="normal")
 
+    # ------------------------------------------------------------ 存放目录
+    def _target_display(self) -> str:
+        saved = str(self.app.config.get("crypto", "target_dir", "") or "")
+        if saved and Path(saved).is_dir():
+            return saved
+        return "未设置（首次加密时选择）"
+
+    def _choose_target(self) -> Path | None:
+        saved = str(self.app.config.get("crypto", "target_dir", "") or "")
+        initial = saved if saved and Path(saved).is_dir() else str(documents_dir())
+        chosen = filedialog.askdirectory(
+            parent=self.app.root, title="选择加密文件的存放目录", initialdir=initial, mustexist=True
+        )
+        if not chosen:
+            return None
+        target = Path(chosen)
+        self.app.config.set("crypto", "target_dir", str(target))
+        self.app.config.save()
+        self.target_var.set(str(target))
+        self._log(f"加密文件存放目录：{target}")
+        return target
+
+    def _ensure_target(self) -> Path | None:
+        """已存过就直接用，没存过才问一次。"""
+        saved = str(self.app.config.get("crypto", "target_dir", "") or "")
+        if saved and Path(saved).is_dir():
+            return Path(saved)
+        return self._choose_target()
+
     # ------------------------------------------------------------ 列表
     def _refresh_list(self) -> None:
         self.listbox.delete(0, "end")
@@ -146,7 +203,8 @@ class CryptoTab(BaseTab):
                 size = human_size(p.stat().st_size) if p.is_file() else "文件夹"
             except OSError:
                 size = "?"
-            self.listbox.insert("end", f"{p.name}    —  {size}    {p.parent}")
+            mark = " · 隐藏" if p.is_file() and winattr.is_hidden(p) else ""
+            self.listbox.insert("end", f"{p.name}{mark}    —  {size}    {p.parent}")
         total = 0
         for p in self.paths:
             try:
@@ -208,18 +266,31 @@ class CryptoTab(BaseTab):
         pwd = self._password(True)
         if not pwd:
             return
-        if not self.confirm("确认加密", f"将加密 {len(self.paths)} 个条目（目录会递归处理）。\n继续吗？"):
+        target = self._ensure_target()
+        if not target:
+            self.info("未选择加密文件的存放目录，已取消。")
+            return
+        hide = bool(self.hide_orig.get())
+        tail = "原文件将被隐藏（不删除）" if hide else "原文件将被删除"
+        if not self.confirm(
+            "确认加密",
+            f"将加密 {len(self.paths)} 个条目（目录会递归处理）。\n\n"
+            f"加密件存放：{target}\n{tail}。\n继续吗？",
+        ):
             return
         self._save_secret(pwd)
-        keep = self.keep_orig.get()
+        self.app.config.set("crypto", "hide_original", hide)
+        self.app.config.set("crypto", "keep_encrypted", bool(self.keep_enc.get()))
+        self.app.config.save()
         self.stop_event.clear()
-        self._log(f"开始加密：{len(self.paths)} 个条目…")
+        self._log(f"开始加密：{len(self.paths)} 个条目 → {target}…")
         self.runner.run(
-            lambda progress=None, should_stop=None: dctf.encrypt_tree(
-                list(self.paths), pwd, keep_original=keep, on_progress=progress, should_stop=should_stop
+            lambda progress=None, should_stop=None: crypto_vault.encrypt_paths(
+                list(self.paths), pwd, target,
+                hide_original=hide, on_progress=progress, should_stop=should_stop,
             ),
-            on_done=self._after, on_progress=self.progress, on_error=self._on_err,
-            stop_event=self.stop_event,
+            on_done=lambda res: self._after(res, "加密"), on_progress=self.progress,
+            on_error=self._on_err, stop_event=self.stop_event,
         )
 
     def _decrypt(self) -> None:
@@ -229,23 +300,31 @@ class CryptoTab(BaseTab):
         pwd = self._password(False)
         if not pwd:
             return
-        keep = self.keep_orig.get()
+        keep = bool(self.keep_enc.get())
         self.stop_event.clear()
-        self._log("开始解密…")
+        self._log("开始解密：优先还原到加密前的原路径…")
         self.runner.run(
-            lambda progress=None, should_stop=None: dctf.decrypt_tree(
-                list(self.paths), pwd, keep_original=keep, on_progress=progress, should_stop=should_stop
+            lambda progress=None, should_stop=None: crypto_vault.decrypt_paths(
+                list(self.paths), pwd, keep_encrypted=keep,
+                on_progress=progress, should_stop=should_stop,
             ),
-            on_done=self._after, on_progress=self.progress, on_error=self._on_err,
-            stop_event=self.stop_event,
+            on_done=lambda res: self._after(res, "解密"), on_progress=self.progress,
+            on_error=self._on_err, stop_event=self.stop_event,
         )
 
-    def _after(self, res) -> None:
-        msg = f"成功 {len(res.ok)} 个，失败 {len(res.failed)} 个，处理 {human_size(res.bytes_done)}"
+    def _after(self, res, action: str) -> None:
+        msg = f"{action}成功 {len(res.ok)} 个，失败 {len(res.failed)} 个，处理 {human_size(res.bytes_done)}"
         self._log(msg)
-        for p, err in res.failed[:15]:
+        for src, dst in res.outs[:8]:
+            self._log(f"  → {dst}")
+        if len(res.outs) > 8:
+            self._log(f"  … 另有 {len(res.outs) - 8} 个")
+        for p, err in res.failed[:10]:
             self._log(f"  × {p.name}：{err}")
+        for p, why in res.skipped[:5]:
+            self._log(f"  - 跳过 {p.name}：{why}")
         self.status(msg)
+        self.paths = [p for p in self.paths if p.exists()]
         self._refresh_list()
 
     def _save_secret(self, pwd: str) -> None:
