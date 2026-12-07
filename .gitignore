@@ -30,3 +30,6 @@ docs/preview_*.png
 docs/exe_*.png
 docs/ui_organize.png
 docs/before_crowded.png
+
+# 本地界面预览页（含内部返工记录，不入库）
+docs/ui_preview.html
