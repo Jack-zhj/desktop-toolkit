@@ -1,0 +1,617 @@
+"""功能体检 —— 真实触发每个页面的主要交互（含模拟鼠标点击、右键菜单、文件操作）。"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# 测试隔离：不碰真实用户配置
+import os  # noqa: E402
+os.environ.setdefault("DESKTOOL_DATA_DIR", tempfile.mkdtemp(prefix="desktool_test_"))
+
+from tkinter import messagebox  # noqa: E402
+from tkinter import filedialog, simpledialog  # noqa: E402
+import tkinter as tk  # noqa: E402
+
+DIALOGS: list[tuple[str, str, str]] = []
+
+
+def _rec(kind):
+    def _inner(title="", msg="", *a, **k):
+        DIALOGS.append((kind, str(title), str(msg)))
+        return None
+
+    return _inner
+
+
+messagebox.showerror = _rec("error")
+messagebox.showwarning = _rec("warn")
+messagebox.showinfo = _rec("info")
+messagebox.askyesno = lambda *a, **k: True  # 自动确认
+
+from desktool.ui.app import App  # noqa: E402
+from desktool.ui import fileops  # noqa: E402
+from desktool.ui.widgets import Row, TreeTable  # noqa: E402
+from desktool.services import sysinfo  # noqa: E402
+
+FAIL: list[str] = []
+OK: list[str] = []
+
+
+def ok(msg: str) -> None:
+    OK.append(msg)
+    print("  OK   ", msg)
+
+
+def bad(msg: str) -> None:
+    FAIL.append(msg)
+    print("  FAIL ", msg)
+
+
+def menu_labels(tab, iid: str) -> list[str]:
+    """不改真实菜单，只截获 FileActions 要弹出的条目文字。"""
+    captured: list[str] = []
+
+    def fake_popup(_widget, _event, items):
+        captured.extend(["" if it is None else it[0] for it in items])
+
+    orig = fileops.popup
+    fileops.popup = fake_popup
+    try:
+        tab.file_menu._on_context(iid, types.SimpleNamespace(x_root=0, y_root=0))
+    finally:
+        fileops.popup = orig
+    return captured
+
+
+def main() -> int:
+    app = App()
+    app.root.geometry("1280x820+40+20")
+    app.root.update()
+
+    def pump(sec: float = 0.5) -> None:
+        t0 = time.time()
+        while time.time() - t0 < sec:
+            app.root.update()
+            time.sleep(0.03)
+
+    def wait_idle(limit: float = 30.0) -> None:
+        t0 = time.time()
+        while time.time() - t0 < limit and app.runner.busy:
+            app.root.update()
+            time.sleep(0.05)
+        pump(0.4)
+
+    def wait_until(pred, limit: float = 20.0) -> bool:
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            if pred():
+                pump(0.25)
+                return True
+            app.root.update()
+            time.sleep(0.04)
+        return False
+
+    # ---------------- 桌面整理（真实文件）
+    print("\n[1] 桌面整理")
+    demo = Path(tempfile.mkdtemp(prefix="audit_desk_"))
+    for n in ("a.png", "b.xlsx", "c.pdf", "d.mp4", "e.exe", "f.zip", "g.txt", "h.lnk"):
+        (demo / n).write_bytes(b"0" * 2048)
+    (demo / "文件夹").mkdir()
+    app.goto("organize")
+    pump()
+    tab = app._tabs["organize"]
+    if tab.title == "桌面整理" and app._nav["organize"].label.cget("text") == "桌面整理":
+        ok("名称已改为「桌面整理」（页头 + 侧栏）")
+    else:
+        bad(f"名称未改：{tab.title} / {app._nav['organize'].label.cget('text')}")
+    tab.root_row.set(str(demo))
+    tab.target_row.set(str(demo / "整理结果"))
+    tab._on_preview()
+    wait_idle()
+    if tab.table.rows:
+        ok(f"预览生成 {len(tab.table.rows)} 行")
+    else:
+        bad("预览没有生成任何方案")
+
+    if tab.table.rows:
+        iid = tab.table.tree.get_children()[0]
+        labels = menu_labels(tab, iid)
+        if "打开所在目录" in labels or "在资源管理器中定位" in labels:
+            ok(f"预览行右键菜单可用（{len(labels)} 项）")
+        else:
+            bad(f"预览行右键菜单缺少打开项：{labels}")
+        bbox = tab.table.tree.bbox(iid, "#1")
+        if bbox:
+            before = tab.table.rows[iid].checked
+            tab.table.tree.event_generate(
+                "<Button-1>", x=bbox[0] + bbox[2] // 2, y=bbox[1] + bbox[3] // 2
+            )
+            pump(0.3)
+            after = tab.table.rows[iid].checked
+            if before != after:
+                ok(f"点击勾选框生效（{before} -> {after}）")
+            else:
+                bad("点击勾选框没有反应")
+        else:
+            bad("无法取得单元格坐标")
+
+    tab._on_run()
+    wait_idle()
+    moved = list((demo / "整理结果").rglob("*")) if (demo / "整理结果").exists() else []
+    if any(x.is_file() for x in moved):
+        ok(f"整理执行成功，归档 {sum(1 for x in moved if x.is_file())} 个文件")
+    else:
+        bad("整理没有产生任何归档")
+    tab._on_undo()
+    wait_idle()
+    if (demo / "a.png").exists() or (demo / "b.xlsx").exists():
+        ok("撤销成功，文件已还原")
+    else:
+        bad("撤销后文件未还原")
+
+    # ---------------- 系统清理
+    print("\n[2] 系统清理")
+    app.goto("cleanup")
+    pump()
+    tab = app._tabs["cleanup"]
+    tab._on_scan()
+    wait_idle(60)
+    if tab.table.rows:
+        ok(f"扫描到 {len(tab.table.rows)} 个清理项")
+        iid = tab.table.tree.get_children()[0]
+        tab.table.tree.see(iid)      # 确保首行在可视区域内，bbox 才拿得到坐标
+        pump(0.2)
+        bbox = tab.table.tree.bbox(iid, "#1")
+        if bbox:
+            before = tab.table.rows[iid].checked
+            tab.table.tree.event_generate(
+                "<Button-1>", x=bbox[0] + bbox[2] // 2, y=bbox[1] + bbox[3] // 2
+            )
+            pump(0.3)
+            if tab.table.rows[iid].checked != before:
+                ok("清理项勾选切换有效")
+            else:
+                bad("清理项点击勾选无效")
+        labels: list[str] = []
+        for cid in tab.table.tree.get_children()[:6]:
+            labels = menu_labels(tab, cid)
+            if labels:
+                break
+        if labels:
+            ok(f"清理项右键菜单可用（{labels[0]} 等 {len(labels)} 项）")
+        else:
+            bad("清理项右键菜单为空")
+    else:
+        bad("系统清理没有扫描到任何项目")
+
+    # ---------------- 空间清单
+    print("\n[3] 空间清单")
+    app.goto("sizes")
+    pump(1.2)
+    tab = app._tabs["sizes"]
+    wait_idle(60)
+    home = str(tab.path_row.get())
+    if "appdata" in home.lower():
+        ok(f"默认目录是 AppData：{home}")
+    else:
+        bad(f"默认目录不是 AppData：{home}")
+    if tab.table.rows:
+        ok(f"进入即自动统计出 {len(tab.table.rows)} 个子项")
+    else:
+        bad("进入空间清单后没有任何结果")
+    if [d for d in DIALOGS if d[0] == "error"]:
+        bad(f"进入空间清单弹了错误框：{DIALOGS[-1]}")
+    else:
+        ok("进入空间清单没有报错弹窗")
+
+    tab.path_row.set(str(demo))
+    tab._on_scan()
+    wait_idle(60)
+    if tab.table.rows:
+        ok(f"目录分析出 {len(tab.table.rows)} 个子项")
+    else:
+        bad("空间清单未分析出结果")
+
+    dir_iid = None
+    for iid, row in tab.table.rows.items():
+        if getattr(row.data, "is_dir", False):
+            dir_iid = iid
+            break
+    if dir_iid:
+        labels = menu_labels(tab, dir_iid)
+        need = {"打开文件夹", "重命名…", "移动到…", "删除到回收站", "在此分析体积"}
+        missing = need - set(labels)
+        if not missing:
+            ok(f"文件夹右键菜单齐全（{len(labels)} 项）")
+        else:
+            bad(f"文件夹右键菜单缺少：{missing}")
+    else:
+        bad("空间清单里没有文件夹行")
+
+    # ---------------- 文件搜索
+    print("\n[4] 文件搜索")
+    app.goto("search")
+    pump()
+    tab = app._tabs["search"]
+    if tab.scope_var.get() == "drive" and tab.drive_var.get().upper().startswith("C:"):
+        ok(f"搜索范围默认 C 盘（{tab.drive_var.get()}）")
+    else:
+        bad(f"搜索范围默认不是 C 盘：{tab.scope_var.get()} / {tab.drive_var.get()}")
+    if "all" in str(tab.rb_all.cget("value")):
+        ok("提供「全盘（所有本地盘）」选项")
+    else:
+        bad("缺少全盘选项")
+
+    tab.scope_var.set("custom")
+    tab._sync_scope()
+    tab.dir_var.set(str(demo))
+    tab.pattern.set("*.txt;*.png")
+    tab._on_search()
+    wait_idle(60)
+    if tab.table.rows:
+        ok(f"搜索命中 {len(tab.table.rows)} 个文件")
+    else:
+        bad("文件搜索无结果")
+
+    # 右键菜单 + 双击打开
+    iid = tab.table.tree.get_children()[0]
+    labels = menu_labels(tab, iid)
+    need = {"打开文件", "打开所在目录", "重命名…", "移动到…", "删除到回收站", "复制完整路径"}
+    missing = need - set(labels)
+    if not missing:
+        ok(f"搜索结果右键菜单齐全（{len(labels)} 项）")
+    else:
+        bad(f"搜索结果右键菜单缺少：{missing}")
+
+    opened: list[Path] = []
+    orig_open = sys.modules["desktool.ui.tabs.search"].open_file
+    sys.modules["desktool.ui.tabs.search"].open_file = lambda p: opened.append(p)
+    try:
+        tab._activate(iid)
+    finally:
+        sys.modules["desktool.ui.tabs.search"].open_file = orig_open
+    if opened and opened[0] == tab.table.row_of(iid).data.path:
+        ok("双击会打开文档/文件")
+    else:
+        bad("双击没有触发打开")
+
+    # 重命名
+    src = demo / "g.txt"
+    tab.pattern.set("g.txt")
+    tab._on_search()
+    wait_idle(30)
+    old_ask = simpledialog.askstring
+    simpledialog.askstring = lambda *a, **k: "g2.txt"
+    try:
+        tab.file_menu.rename(src)
+    finally:
+        simpledialog.askstring = old_ask
+    pump(0.4)
+    if (demo / "g2.txt").exists() and not src.exists():
+        ok("右键重命名生效")
+    else:
+        bad("重命名未生效")
+
+    # 移动到
+    moved_src = demo / "f.zip"
+    (demo / "moved").mkdir(exist_ok=True)
+    old_dir = filedialog.askdirectory
+    filedialog.askdirectory = lambda *a, **k: str(demo / "moved")
+    try:
+        tab.file_menu.move(moved_src)
+        wait_idle(20)
+    finally:
+        filedialog.askdirectory = old_dir
+    if (demo / "moved" / "f.zip").exists():
+        ok("右键移动文件生效")
+    else:
+        bad("移动文件未生效")
+
+    # 删除到回收站
+    del_file = demo / "del.txt"
+    del_file.write_bytes(b"x" * 128)
+    tab.file_menu.delete([del_file])
+    wait_idle(20)
+    if not del_file.exists():
+        ok("右键删除（进回收站）生效")
+    else:
+        bad("删除未生效")
+
+    # C 盘整盘 5 秒
+    tab.last = None
+    tab.scope_var.set("drive")
+    tab.drive_var.set("C:\\")
+    tab._sync_scope()
+    tab.pattern.set("*.zzz_no_such_ext")
+    tab.content.set("")
+    t0 = time.time()
+    tab._on_search()
+    hit = wait_until(lambda: tab.last is not None, 20)
+    wall = time.time() - t0
+    if not hit or tab.last is None:
+        bad("整盘搜索 20 秒内没有返回")
+    else:
+        res = tab.last
+        if wall <= 5.5 and res.elapsed <= 5.0:
+            ok(f"C 盘整盘搜索 {wall:.2f}s 返回（扫描 {res.scanned:,} 条目，超时={res.timed_out}）")
+        else:
+            bad(f"整盘搜索太慢：界面 {wall:.2f}s / 引擎 {res.elapsed:.2f}s")
+
+    # ---------------- 下载整理（仅预览）
+    print("\n[5] 下载整理")
+    app.goto("downloads")
+    pump()
+    tab = app._tabs["downloads"]
+    tab.root_row.set(str(demo))
+    tab.target_row.set(str(demo / "下载归档"))
+    tab._on_preview()
+    wait_idle()
+    ok(f"预览可用（{len(tab.table.rows)} 行）" if tab.table.rows else "预览返回 0 行")
+
+    # ---------------- 程序卸载（只读表 + 右键卸载并清理）
+    print("\n[6] 程序卸载")
+    app.goto("installs")
+    pump()
+    tab = app._tabs["installs"]
+    tab._load()
+    wait_idle(60)
+    if tab.table.rows:
+        ok(f"读取到 {len(tab.table.rows)} 个已安装程序")
+        iid = tab.table.tree.get_children()[0]
+        tab.table.tree.selection_set(iid)
+        pump(0.2)
+        tab._on_select(list(tab.table.tree.selection()))
+        ok("选中行回调正常")
+        if tab.table.on_context:
+            ok("程序行已绑定右键菜单")
+        else:
+            bad("程序行没有右键菜单")
+
+        # 右键菜单必须给出「卸载并清理 / 清理残留」
+        installs_mod = sys.modules["desktool.ui.tabs.installs"]
+        captured: list[str] = []
+
+        def fake_popup(_w, _e, items):
+            captured.extend(["" if it is None else it[0] for it in items])
+
+        orig_popup = installs_mod.popup
+        installs_mod.popup = fake_popup
+        try:
+            tab._on_context(iid, types.SimpleNamespace(x_root=0, y_root=0))
+        finally:
+            installs_mod.popup = orig_popup
+        need = {"卸载并清理残留", "清理残留（安装目录 + 注册表）", "打开安装位置"}
+        missing = need - set(captured)
+        if not missing:
+            ok(f"右键菜单含卸载并清理（{len(captured)} 项）")
+        else:
+            bad(f"右键菜单缺少：{missing}")
+
+        # 真实走一遍「卸载并清理」：假卸载程序 + 临时安装目录 + HKCU 测试卸载项
+        import winreg
+
+        from desktool.core.models import InstalledApp
+
+        sub = r"Software\DeskToolTest\Uninstall\AuditUninstall"
+        inst_root = Path(tempfile.mkdtemp(prefix="audit_install_"))
+        (inst_root / "应用.exe").write_bytes(b"0" * 3000)
+        (inst_root / "cache").mkdir()
+        (inst_root / "cache" / "a.log").write_bytes(b"1" * 800)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, sub) as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "审计用测试程序")
+            winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, "1.0")
+
+        fake_app = InstalledApp(
+            name="审计用测试程序", version="1.0", location=str(inst_root),
+            hive="HKCU", reg_path=sub, uninstall=r"C:\fake\uninstall.exe /S",
+        )
+        old_start, old_wait, old_sel = sysinfo.start_uninstall, sysinfo.wait_uninstall, tab._selected_app
+        sysinfo.start_uninstall = lambda cmd: (None, "已启动卸载程序：uninstall.exe", r"C:\fake\uninstall.exe")
+        sysinfo.wait_uninstall = lambda proc, exe="", timeout=0, should_stop=None: (True, "卸载程序已退出")
+        tab._selected_app = lambda: fake_app
+        try:
+            tab._uninstall()
+            wait_idle(40)
+        finally:
+            sysinfo.start_uninstall, sysinfo.wait_uninstall, tab._selected_app = old_start, old_wait, old_sel
+
+        if not inst_root.exists():
+            ok("卸载后安装目录已删除")
+        else:
+            bad(f"卸载后安装目录仍在：{inst_root}")
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub)
+            bad("卸载后注册表卸载项仍在")
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+        except FileNotFoundError:
+            ok("卸载后注册表卸载项已清理")
+        if any(d[0] == "info" and "卸载完成" in d[1] for d in DIALOGS):
+            ok("卸载结果有汇总提示")
+        else:
+            bad("卸载后没有汇总提示")
+    else:
+        bad("程序卸载列表为空")
+
+    # ---------------- 端口进程
+    print("\n[7] 端口进程")
+    app.goto("ports")
+    pump()
+    tab = app._tabs["ports"]
+    tab._load()
+    wait_idle(60)
+    if tab.table.rows:
+        ok(f"读取到 {len(tab.table.rows)} 条连接")
+        if tab.table.on_context:
+            ok("连接行已绑定右键菜单")
+        else:
+            bad("连接行没有右键菜单")
+    else:
+        bad("端口列表为空")
+
+    # ---------------- 网络测试
+    print("\n[8] 网络测试")
+    app.goto("net")
+    pump()
+    tab = app._tabs["net"]
+    tab._on_scan()
+    wait_idle(40)
+    text = tab.text.get("1.0", "end")
+    if "开放" in text or "超时" in text or "失败" in text:
+        ok("端口扫描有输出")
+    else:
+        bad(f"网络测试无有效输出：{text[:60]!r}")
+
+    # ---------------- 文档加密（真实往返）
+    print("\n[9] 文档加密")
+    app.goto("crypto")
+    pump()
+    tab = app._tabs["crypto"]
+    vault = Path(tempfile.mkdtemp(prefix="audit_vault_"))
+    (vault / "secret.txt").write_text("机密内容 12345", encoding="utf-8")
+    tab.paths = [vault / "secret.txt"]
+    tab._refresh_list()
+    tab.pwd.set("abc123456")
+    tab.pwd2.set("abc123456")
+    tab._encrypt()
+    wait_idle(40)
+    enc = vault / "secret.txt.dctf"
+    if enc.exists():
+        ok(f"加密成功（{enc.stat().st_size} 字节）")
+    else:
+        bad("加密未生成 .dctf 文件")
+    tab.paths = [enc]
+    tab._refresh_list()
+    tab._decrypt()
+    wait_idle(40)
+    if (vault / "secret.txt").exists() and "机密内容" in (vault / "secret.txt").read_text("utf-8"):
+        ok("解密还原成功")
+    else:
+        bad("解密未还原原文件")
+
+    # ---------------- 界面稳定（防闪动）
+    print("\n[10] 界面稳定（防闪动）")
+    # 1) 忙碌态/进度条出现不能让状态栏或内容区长高变矮
+    app.goto("cleanup")
+    pump(0.4)
+    base = (app.status_label.master.winfo_height(), app.content.winfo_height())
+    app.set_progress(None, "忙碌测试…")
+    pump(0.3)
+    a = (app.status_label.master.winfo_height(), app.content.winfo_height())
+    app.set_progress(0.5, "")
+    app._on_busy(True)
+    pump(0.25)
+    b = (app.status_label.master.winfo_height(), app.content.winfo_height())
+    app._on_busy(False)
+    pump(0.3)
+    c = (app.status_label.master.winfo_height(), app.content.winfo_height())
+    if len({base, a, b, c}) == 1:
+        ok(f"忙碌态/进度条切换时状态栏与内容区尺寸不变（{base[0]}px / {base[1]}px）")
+    else:
+        bad(f"忙碌态导致布局跳动：{base} → {a} → {b} → {c}")
+    # 2) 空闲时直接调 set_progress(None) 不应抛 TclError（旧版会）
+    try:
+        app.set_progress(None, "")
+        pump(0.2)
+        app._on_busy(False)
+        pump(0.2)
+        ok("空闲时 set_progress 不再抛 TclError")
+    except Exception as exc:  # noqa: BLE001
+        bad(f"set_progress 空闲调用异常：{exc}")
+    # 3) 切页不再 unmap：走过的页签应该都还在 mapped 状态
+    for key in ("cleanup", "sizes", "search", "installs", "crypto", "net", "ports", "downloads", "organize"):
+        app.goto(key)
+        pump(0.2)
+    # 前面跑过真实的卸载/清理，窗口可能被系统收起（iconic）——先还原再判断映射状态
+    try:
+        app.root.deiconify()
+        app.root.state("normal")
+        app.root.update()
+    except Exception:  # noqa: BLE001
+        pass
+    pump(0.3)
+    live = [k for k, t in app._tabs.items() if t.winfo_ismapped()]
+    kids = app.content.winfo_children()
+    top = next((k for k, t in app._tabs.items() if t is kids[-1]), "")
+    if len(live) == len(app._tabs) and top == app._current:
+        ok(f"切页用叠放 + tkraise：{len(live)} 个页签保持 mapped，最上层={top}")
+    else:
+        bad(
+            f"切页仍会卸载页签：mapped {len(live)}/{len(app._tabs)}，最上层={top}，"
+            f"当前={app._current}，窗口={app.root.state()}"
+        )
+    # 4) 侧栏选中态不能让导航项行高变化
+    h_before = app._nav["crypto"].winfo_height()
+    app.goto("crypto")
+    pump(0.3)
+    app.goto("organize")
+    pump(0.3)
+    if app._nav["crypto"].winfo_height() == h_before and app._nav["organize"].winfo_height() == h_before:
+        ok(f"侧栏选中/取消选中不改变行高（{h_before}px）")
+    else:
+        bad("侧栏导航项行高随选中态变化，会顶得整列重排")
+
+    # 5) 表格列宽变化只重写可视行（旧版会把全表几千行都写一遍）
+    win = tk.Toplevel(app.root)
+    win.geometry("900x420+120+120")
+    tbl = TreeTable(win, [("name", "名称", 220, "w"), ("size", "体积", 100, "e")], checkable=True)
+    tbl.pack(fill="both", expand=True)
+    tbl.set_rows([Row({"name": f"file_{i:04d}_long_name_for_elide.txt", "size": "1.00 KB"}, data=i) for i in range(600)])
+    pump(0.6)
+    vis = len(tbl._visible_iids())
+    writes = {"n": 0}
+    orig_item = tbl.tree.item
+
+    def counting(*a, **kw):
+        if "values" in kw:
+            writes["n"] += 1
+        return orig_item(*a, **kw)
+
+    tbl.tree.item = counting
+    tbl._col_w = {k: v - 120 for k, v in tbl._col_w.items()}  # 伪造"列宽变了"
+    tbl._fit_columns()
+    tbl.tree.item = orig_item
+    if vis and writes["n"] <= vis + 6:
+        ok(f"列宽变化只重排可视行：600 行里写了 {writes['n']} 行（可视 {vis} 行）")
+    else:
+        bad(f"列宽变化仍全表重写：{writes['n']} 行（可视 {vis} 行）")
+    # 6) 滚动后应把新露出来的行补排一次
+    writes["n"] = 0
+    tbl.tree.item = counting
+    tbl.tree.yview_moveto(0.5)
+    pump(0.35)
+    tbl.tree.item = orig_item
+    if 0 < writes["n"] <= 40:
+        ok(f"滚动时补排新露出的行：{writes['n']} 行")
+    else:
+        bad(f"滚动后没有补排（{writes['n']} 行），长文本可能错位")
+    win.destroy()
+    pump(0.2)
+
+    # ---------------- 弹窗汇总
+    errs = [d for d in DIALOGS if d[0] == "error"]
+    if errs:
+        bad(f"过程中出现 {len(errs)} 个错误弹窗：{errs[0][1]}")
+    else:
+        ok("全过程没有错误弹窗")
+
+    print("\n" + "=" * 56)
+    print(f"通过 {len(OK)} 项，失败 {len(FAIL)} 项")
+    for f in FAIL:
+        print("  × ", f)
+    if DIALOGS:
+        print("弹窗记录：")
+        for kind, title, msg in DIALOGS[:8]:
+            print(f"  [{kind}] {title}: {msg[:70]}")
+    app.runner.shutdown()
+    app.root.destroy()
+    return 0 if not FAIL else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,32 @@
+# ---- 打包产物（体积大，不入库）----
+build/
+dist/
+*.spec
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# ---- 运行期数据与日志 ----
+*.log
+_selftest.txt
+*.dctf
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# ---- 调试用截图（保留 tab_*.png 与 ui_preview.html）----
+docs/_*.png
+docs/preview_*.png
+docs/exe_*.png
+docs/ui_organize.png
+docs/before_crowded.png
