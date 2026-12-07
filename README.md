@@ -1,5 +1,9 @@
 # 桌面小工具 DesktopToolkit
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#已知限制)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](requirements.txt)
+
 一款 Windows 桌面运维工具箱：整理桌面、清理垃圾、查空间占用、搜文件、卸载程序、看端口、测网络、加密文档。
 纯 Python + Tkinter 实现，无第三方 UI 框架，打包后单文件即可分发。
 
@@ -194,4 +198,6 @@ python tests/audit.py              # 交互体检：真实点击、右键菜单�
 
 ## 许可
 
-本仓库未附带开源许可证，默认保留所有权利。如需使用或二次分发，请先联系作者。
+本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 Jack-zhj。
+
+可以自由使用、修改、分发，包括商业用途，保留版权声明即可。软件按「现状」提供，不附带任何担保。
