@@ -50,8 +50,8 @@ def main() -> int:
                 continue
             kids = len(tab.winfo_children())
             print(f"  {key:10s} {title:8s} 控件组={kids:2d}  OK")
-        # 退出时保存配置的路径
-        app.runner.shutdown()
+        # 走真实退出路径（含停托盘、保存配置）
+        app.quit_app()
     except Exception:  # noqa: BLE001
         traceback.print_exc()
         return 2

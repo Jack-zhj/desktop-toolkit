@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 # 测试隔离：不碰真实用户配置
 import os, tempfile  # noqa: E402
 os.environ.setdefault("DESKTOOL_DATA_DIR", tempfile.mkdtemp(prefix="desktool_test_"))
+os.environ.setdefault("DESKTOOL_NO_TRAY", "1")   # 截图不需要托盘图标
 
 from tkinter import messagebox  # noqa: E402
 
@@ -116,8 +117,7 @@ def main() -> int:
     img.save(out)
     print(f"{key} saved {img.size}")
 
-    app.runner.shutdown()
-    app.root.destroy()
+    app.quit_app()
     return 0
 
 

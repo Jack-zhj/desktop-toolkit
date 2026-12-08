@@ -13,6 +13,7 @@ from .. import APP_NAME, __version__
 from ..config import config
 from ..log import get
 from ..paths import data_dir, desktop_dir, is_admin, resource_path
+from ..services import instance
 from . import theme
 from .taskrunner import TaskRunner
 
@@ -52,7 +53,9 @@ _F_BOLD = theme.f(10, "bold")
 
 
 class App:
-    def __init__(self) -> None:
+    def __init__(self, *, hidden: bool = False) -> None:
+        """hidden=True：先不显示窗口（自检用）。托盘由原生守护进程负责，
+        界面进程只在被拉起时存在，关掉窗口整个进程就退出，不吃内存。"""
         theme.enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} v{__version__}")
@@ -60,6 +63,9 @@ class App:
         self.root.minsize(980, 620)
         self.root.configure(bg=theme.BG)
         self.config = config
+        self._quitting = False
+        if hidden:
+            self.root.withdraw()
         theme.setup(self.root)
         self._apply_icon()
 
@@ -81,7 +87,11 @@ class App:
             self.root.bind(f"<Control-Key-{i}>", lambda _e, k=key: self.goto(k))
         self._center()
         self.goto("organize")
-        log.info("启动 %s v%s | admin=%s | dir=%s", APP_NAME, __version__, is_admin(), desktop_dir())
+        self.root.after(200, self._tick)
+        log.info(
+            "界面启动 %s v%s | admin=%s | dir=%s",
+            APP_NAME, __version__, is_admin(), desktop_dir(),
+        )
 
     # ------------------------------------------------------------ 图标
     def _apply_icon(self) -> None:
@@ -306,6 +316,53 @@ class App:
                 ev.set()
         self.set_status("正在取消…")
 
+    # ------------------------------------------------------------ 托盘唤醒
+    def _tick(self) -> None:
+        """托盘守护进程发来「把窗口叫出来」时，把窗口抬到前台。"""
+        try:
+            if instance.poll_show():
+                self.show_window()
+        except Exception:  # noqa: BLE001
+            log.exception("唤醒处理失败")
+        try:
+            self.root.after(300, self._tick)
+        except tk.TclError:
+            pass
+
+    def show_window(self) -> None:
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            log.debug("显示窗口失败（窗口可能已销毁）")
+
+    def _save_window(self) -> None:
+        try:
+            if self.root.state() == "normal":
+                config.set("ui", "window", self.root.geometry())
+            config.save()
+        except Exception:  # noqa: BLE001
+            log.debug("保存窗口尺寸失败")
+
+    def quit_app(self) -> None:
+        """关窗口就是退出进程：托盘图标由原生守护进程继续守着。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        self._save_window()
+        instance.release()
+        try:
+            self.runner.shutdown()
+        except Exception:  # noqa: BLE001
+            log.debug("关闭任务线程失败")
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        log.info("退出")
+
     # ------------------------------------------------------------ 其他
     def _center(self) -> None:
         self.root.update_idletasks()
@@ -332,19 +389,15 @@ class App:
             "• 整理/删除前可预览，整理后可一键撤销\n"
             "• 密码用 Windows DPAPI 加密存储\n"
             "• 文件加密 AES-256-GCM（PBKDF2 20 万次）\n"
-            "• 删除不经过命令行，危险路径强拦截\n\n"
+            "• 删除不经过命令行，危险路径强拦截\n"
+            "• 托盘常驻用原生守护进程（约 2 MB），界面按需启动\n\n"
             f"数据目录：{data_dir()}\n日志：Ctrl+L",
             parent=self.root,
         )
 
     def _on_close(self) -> None:
-        try:
-            config.set("ui", "window", self.root.geometry())
-            config.save()
-        except Exception:  # noqa: BLE001
-            pass
-        self.runner.shutdown()
-        self.root.destroy()
+        # 关窗口＝退出界面进程（托盘守护还在），从不弹确认框
+        self.quit_app()
 
     def run(self) -> None:
         self.root.mainloop()

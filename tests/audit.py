@@ -1,6 +1,9 @@
 """功能体检 —— 真实触发每个页面的主要交互（含模拟鼠标点击、右键菜单、文件操作）。"""
 from __future__ import annotations
 
+import ctypes
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -37,7 +40,7 @@ messagebox.askyesno = lambda *a, **k: True  # 自动确认
 from desktool.ui.app import App  # noqa: E402
 from desktool.ui import fileops  # noqa: E402
 from desktool.ui.widgets import Row, TreeTable  # noqa: E402
-from desktool.services import sysinfo  # noqa: E402
+from desktool.services import instance, sysinfo  # noqa: E402
 from desktool.core import winattr  # noqa: E402
 
 FAIL: list[str] = []
@@ -68,6 +71,58 @@ def menu_labels(tab, iid: str) -> list[str]:
     finally:
         fileops.popup = orig
     return captured
+
+
+def _visible_titles(pid: int) -> list[str]:
+    """枚举某个进程下「可见且有标题」的顶层窗口。"""
+    if os.name != "nt":
+        return []
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    out: list[str] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lparam):  # noqa: ANN001
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                out.append(buf.value)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return out
+
+
+def _private_mb(pid: int) -> float:
+    """进程私有内存（任务管理器里「内存」那一列），单位 MB。"""
+    from ctypes import wintypes
+
+    class _PMC(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    psapi = ctypes.WinDLL("psapi")
+    handle = kernel32.OpenProcess(0x1000 | 0x0400, False, pid)
+    if not handle:
+        return -1.0
+    info = _PMC()
+    info.cb = ctypes.sizeof(_PMC)
+    psapi.GetProcessMemoryInfo(handle, ctypes.byref(info), info.cb)
+    kernel32.CloseHandle(handle)
+    return info.PrivateUsage / 1048576
 
 
 def main() -> int:
@@ -663,6 +718,85 @@ def main() -> int:
     win.destroy()
     pump(0.2)
 
+    # ---------------- 托盘常驻（原生守护）与内存
+    print("\n[11] 托盘常驻与内存占用")
+    stub_src = ROOT / "assets" / "tray_stub.exe"
+    held = instance.acquire_window()      # 模拟界面进程持有窗口互斥体
+    if not stub_src.is_file():
+        bad("缺少 assets/tray_stub.exe，托盘常驻无法验证")
+    elif not held:
+        bad("窗口互斥体被占用（另有界面在跑），跳过托盘联动测试")
+    else:
+        work = Path(tempfile.mkdtemp(prefix="audit_stub_"))
+        shutil.copy2(stub_src, work / "桌面小工具_托盘.exe")
+        shutil.copy2(ROOT / "assets" / "app.ico", work / "app.ico")
+        env = dict(os.environ)
+        env["DESKTOOL_NO_AUTOSTART"] = "1"     # 别把测试用的副本写进真实启动项
+        proc = subprocess.Popen([str(work / "桌面小工具_托盘.exe")], cwd=str(work), env=env)
+        try:
+            time.sleep(1.6)
+            if proc.poll() is not None:
+                bad(f"托盘守护启动后立刻退出（rc={proc.returncode}）")
+            else:
+                priv = _private_mb(proc.pid)
+                if priv <= 10:
+                    ok(f"托盘常驻私有内存 {priv:.1f} MB（目标 ≤ 10 MB）")
+                else:
+                    bad(f"托盘常驻私有内存 {priv:.1f} MB，超出 10 MB")
+                if instance.tray_running():
+                    ok("托盘守护已就绪，可被界面检测到")
+                else:
+                    bad("界面侧检测不到托盘守护")
+                if not _visible_titles(proc.pid):
+                    ok("托盘守护自身没有可见窗口（不打扰用户）")
+                else:
+                    bad(f"托盘守护有可见窗口：{_visible_titles(proc.pid)[:2]}")
+
+                # 左键点托盘 → 应把已在跑的界面叫到前台，而不是再开一个
+                fired: list[int] = []
+                original_show = app.show_window
+
+                def _spy() -> None:
+                    fired.append(1)
+                    original_show()
+
+                app.show_window = _spy
+                try:
+                    user32 = ctypes.windll.user32
+                    hwnd = user32.FindWindowW("DeskToolTrayStub", "DeskToolTray")
+                    if hwnd:
+                        user32.PostMessageW(hwnd, 0x8000 + 1, 0, 0x0202)   # WM_TRAY / 左键
+                        pump(1.2)
+                    else:
+                        bad("找不到托盘守护的窗口")
+                finally:
+                    app.show_window = original_show
+                if fired:
+                    ok("点托盘左键唤醒了已打开的界面窗口")
+                else:
+                    bad("托盘点击没有唤醒界面")
+
+                # 第二个守护进程应当立刻让位（单实例）
+                second = subprocess.Popen(
+                    [str(work / "桌面小工具_托盘.exe")], cwd=str(work), env=env
+                )
+                try:
+                    second.wait(3)
+                    ok("重复启动的托盘守护会立即退出（单实例）")
+                except subprocess.TimeoutExpired:
+                    bad("重复启动的托盘守护没有退出")
+                finally:
+                    if second.poll() is None:
+                        second.kill()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+            shutil.rmtree(work, ignore_errors=True)
+        instance.release()
+
     # ---------------- 弹窗汇总
     errs = [d for d in DIALOGS if d[0] == "error"]
     if errs:
@@ -678,8 +812,7 @@ def main() -> int:
         print("弹窗记录：")
         for kind, title, msg in DIALOGS[:8]:
             print(f"  [{kind}] {title}: {msg[:70]}")
-    app.runner.shutdown()
-    app.root.destroy()
+    app.quit_app()
     return 0 if not FAIL else 1
 
 

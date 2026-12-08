@@ -446,6 +446,89 @@ def test_crypto_vault_decrypt_always_visible():
         assert not winattr.is_hidden(f), "解密不该把原文件重新设成隐藏"
 
 
+def test_autostart_command():
+    """自启优先指向托盘守护；没有守护时退回「界面进程 + --silent」。"""
+    from desktool.services import autostart
+
+    from pathlib import Path as _P
+
+    stub = autostart.command(stub="C:/app/桌面小工具_托盘.exe")
+    assert stub == f'"{_P("C:/app/桌面小工具_托盘.exe")}"', stub
+
+    frozen = autostart.command(frozen=True, exe="C:/app/桌面小工具.exe", stub=None)
+    assert frozen == f'"{_P("C:/app/桌面小工具.exe")}" --silent', frozen
+
+    dev = autostart.command(frozen=False, exe="C:/Py/python.exe",
+                            script="C:/proj/run.py", stub=None)
+    assert dev.endswith("--silent") and f'"{_P("C:/proj/run.py")}"' in dev, dev
+
+
+def test_autostart_registry():
+    """写/查/删注册表启动项 + 「用户已配置」标记（用测试键，不碰真实 Run 项）。"""
+    if os.name != "nt":
+        return
+    import winreg
+
+    from desktool.services import autostart
+
+    key, value = r"Software\DeskToolSelfTest", "DeskToolSelfTest"
+    try:
+        assert autostart.disable(key, value)
+        assert not autostart.is_enabled(key, value)
+        assert autostart.enable(key, value, cmd='"C:////x////app.exe" --silent')
+        assert autostart.is_enabled(key, value)
+        assert autostart.enable(key, value, cmd='"C:////y////app.exe" --silent')
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            stored, _kind = winreg.QueryValueEx(handle, value)
+        assert stored == '"C:////y////app.exe" --silent', stored
+        assert autostart.disable(key, value)
+        assert not autostart.is_enabled(key, value)
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+        except OSError:
+            pass
+
+
+def test_instance_window_mutex_and_signal():
+    """窗口互斥体只放行一个界面；托盘发来的唤醒信号只触发一次。"""
+    from desktool.services import instance
+
+    assert instance.acquire_window() is True
+    try:
+        assert instance.acquire_window() is False, "第二个界面不该拿到互斥体"
+        assert instance.window_running() is True, "互斥体在手上却没检测到界面在跑"
+        assert instance.request_show() is True
+        assert instance.poll_show() is True, "唤醒信号丢了"
+        assert instance.poll_show() is False, "信号应当只触发一次"
+    finally:
+        instance.release()
+    assert instance.window_running() is False
+
+
+def test_launch_stub_uses_native_stub(tmp_path=None):
+    """--silent 走的是原生托盘守护，而不是再起一个 Python 进程。"""
+    import run as entry
+
+    from desktool.services import autostart
+
+    stub = autostart.stub_exe()
+    if stub is None:
+        return
+    calls: list = []
+
+    class _Fake:
+        pass
+
+    original = entry.subprocess.Popen
+    entry.subprocess.Popen = lambda cmd, **kw: calls.append(cmd) or _Fake()
+    try:
+        assert entry._launch_stub() == 0
+    finally:
+        entry.subprocess.Popen = original
+    assert calls and str(stub) in calls[0][0], calls
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     bad = 0
