@@ -20,16 +20,17 @@ DEFAULTS: dict[str, Any] = {
         "include_folders": False,
         "skip_hidden": True,
     },
-    # 文件搜索：默认 C 盘，5 秒内出结果
+    # 文件搜索：默认 C 盘，边扫边出结果（不限时，可随时停止）
     "search": {
         "scope": "drive",  # drive | all | custom
         "drive": "",
         "dir": "",
-        "pattern": "*.txt;*.log",
+        "pattern": "",          # 空 = 不按名字过滤；否则按片段/通配符匹配
         "limit": 2000,
         "min_mb": "",
         "days": "",
         "content": "",
+        "skip_system": True,    # 跳过 Windows / AppData 等系统目录
     },
     # 空间清单：默认 AppData
     "sizes": {
@@ -44,6 +45,7 @@ DEFAULTS: dict[str, Any] = {
         "target_dir": "",          # 加密件集中存放目录（空 = 还没问过）
         "hide_original": True,     # 加密后隐藏原文件（固定行为，仅作旧配置兼容）
         "keep_encrypted": False,   # 解密还原后是否保留 .dctf
+        "keep_rescue": True,       # 记住救援密钥（DPAPI 保护，忘密码可免密解密）
     },
     # 界面
     "ui": {

@@ -1,4 +1,4 @@
-"""文件搜索 —— 盘符/全盘 + 编译匹配 + 5 秒预算；结果支持右键全套文件操作。"""
+"""文件搜索 —— 盘符/全盘 + 片段匹配 + 边扫边出结果；结果支持右键全套文件操作。"""
 from __future__ import annotations
 
 import os
@@ -13,7 +13,7 @@ from ...paths import exist_drives, human_size, system_drive
 from .. import theme
 from ..base import BaseTab
 from ..fileops import FileActions, can_open_file, open_file, reveal
-from ..widgets import Row, TreeTable, form_label
+from ..widgets import Row, TreeTable, check, form_label
 
 COLS = [
     ("name", "文件名", 250, "w"),
@@ -22,21 +22,23 @@ COLS = [
     ("dir", "所在目录", 430, "w"),
 ]
 
-BUDGET_SEC = 4.5  # 留 0.5 秒给界面刷新，保证「5 秒内出结果」
-
 
 class SearchTab(BaseTab):
     title = "文件搜索"
     key = "search"
     subtitle = (
-        "默认搜 C 盘，也可切到全盘或指定目录；5 秒内必返回（超时先给出已找到的结果）。"
-        " 右键可打开目录、重命名、移动、删除，双击文档直接打开。"
+        "默认搜 C 盘，也可切到全盘或指定目录。文件名按「片段」匹配：输入 发票 就能找到 "
+        "增值税发票2024.pdf；多个词用空格隔开表示同时包含。 右键可打开目录、重命名、移动、删除。"
     )
     cfg_section = "search"
 
     def build(self) -> None:
         self.results: list[Entry] = []
         self.last: SearchResult | None = None
+        self._stream: list[Entry] = []
+        self._paint_at = 0.0
+        self._dead = ""
+        self._overflow = 0
         cfg = self.app.config.section(self.cfg_section)
 
         self.page_header()
@@ -88,13 +90,13 @@ class SearchTab(BaseTab):
         form = tk.Frame(body, bg=theme.CARD)
         form.pack(fill="x")
         specs = [
-            ("文件名", 18),
+            ("文件名 / 关键词", 18),
             ("大于 (MB)", 8),
             ("最近 (天)", 8),
             ("包含内容", 16),
             ("结果上限", 8),
         ]
-        self.pattern = tk.StringVar(value=str(cfg.get("pattern") or "*.txt;*.log"))
+        self.pattern = tk.StringVar(value=str(cfg.get("pattern") or ""))
         self.min_mb = tk.StringVar(value=str(cfg.get("min_mb") or ""))
         self.days = tk.StringVar(value=str(cfg.get("days") or ""))
         self.content = tk.StringVar(value=str(cfg.get("content") or ""))
@@ -109,18 +111,26 @@ class SearchTab(BaseTab):
 
         act = tk.Frame(body, bg=theme.CARD)
         act.pack(fill="x", pady=(12, 0))
-        theme.label(
-            act, "5 秒上限 · 自动跳过 Windows/WinSxS 等系统目录以保证速度",
-            bg=theme.CARD, fg=theme.FAINT, size=8,
+        self.include_sys = tk.BooleanVar(value=not bool(cfg.get("skip_system", True)))
+        check(
+            act, "包含系统目录（Windows / AppData，扫描更慢）", self.include_sys,
         ).pack(side="left")
+        theme.label(
+            act, "留空 = 不按名字过滤；边扫边出结果，可随时停止",
+            bg=theme.CARD, fg=theme.FAINT, size=8,
+        ).pack(side="left", padx=(14, 0))
         ttk.Button(act, text="开始搜索", style="Primary.TButton", command=self._on_search).pack(
             side="right"
         )
+        self.stop_btn = ttk.Button(
+            act, text="停止", style="CardGhost.TButton", command=self._stop, state="disabled"
+        )
+        self.stop_btn.pack(side="right", padx=(0, 6))
 
         # ---- 结果卡
         res = self.card(expand=True, pady=(0, 14))
         bar = tk.Frame(res.body, bg=theme.CARD)
-        bar.pack(fill="x", padx=14, pady=(12, 10))
+        bar.pack(fill="x", padx=14, pady=(12, 6))
         left = tk.Frame(bar, bg=theme.CARD)
         left.pack(side="left")
         ttk.Button(left, text="打开", style="CardGhost.TButton", command=self._open).pack(
@@ -138,8 +148,10 @@ class SearchTab(BaseTab):
         ttk.Button(left, text="删除选中", style="Danger.TButton", command=self._delete).pack(
             side="left", padx=(8, 0)
         )
-        self.summary = theme.label(bar, "还没有搜索", bg=theme.CARD, fg=theme.MUTED, size=9)
-        self.summary.pack(side="right")
+        # 统计单独占一行：命中数/大小/耗时/上限提示都可能很长，挤在按钮右边会被裁掉
+        self.summary = theme.label(res.body, "还没有搜索", bg=theme.CARD, fg=theme.MUTED, size=9)
+        self.summary.configure(anchor="e")
+        self.summary.pack(fill="x", padx=14, pady=(0, 8))
 
         tk.Frame(res.body, height=1, bg=theme.BORDER).pack(fill="x")
 
@@ -193,13 +205,15 @@ class SearchTab(BaseTab):
     # ------------------------------------------------------------ 搜索
     def _on_search(self) -> None:
         roots = self._roots()
-        if not roots:
-            self.warn("没有可用的盘符，请改用「自定义目录」。")
+        alive = [p for p in roots if p.is_dir()]
+        if not alive:
+            self.warn("搜索范围里没有可访问的目录，请改用「自定义目录」。")
             return
-        bad = [p for p in roots if not p.is_dir()]
-        if bad:
-            self.warn(f"目录不存在或无法访问：\n{bad[0]}")
-            return
+        if len(alive) != len(roots):
+            dead = "、".join(str(p) for p in roots if p not in alive)
+            self._dead = dead
+        else:
+            self._dead = ""
         try:
             min_size = int(float(self.min_mb.get()) * 1024**2) if self.min_mb.get().strip() else 0
             days = float(self.days.get()) if self.days.get().strip() else 0
@@ -210,23 +224,45 @@ class SearchTab(BaseTab):
 
         self._save_cfg()
         self.stop_event.clear()
-        self.status("搜索中…")
+        self.stop_btn.configure(state="normal")
+        self._stream.clear()
+        self._overflow = 0
+        self._paint_at = 0.0
+        self.table.clear()
+        self.status("搜索中…（可随时点停止，结果边扫边出）")
         self.summary.configure(text="搜索中…")
-        pat = self.pattern.get() or "*"
+        pat = self.pattern.get().strip()
         needle = self.content.get().strip()
+        skip_sys = not self.include_sys.get()
         self.runner.run(
             lambda progress=None, should_stop=None: search_files(
-                roots[0], pat, roots=roots, min_size=min_size, newer_days=days,
-                limit=limit, budget_sec=BUDGET_SEC, content=needle,
-                on_progress=progress, should_stop=should_stop,
+                alive[0], pat, roots=alive, min_size=min_size, newer_days=days,
+                limit=limit, budget_sec=0, content=needle, skip_system=skip_sys,
+                on_progress=progress,
+                on_batch=(lambda items: progress(hits=items)) if progress else None,
+                should_stop=should_stop,
             ),
             on_done=self._after_search,
-            on_progress=lambda done=0, total=0, current="", elapsed=0: self.app.set_progress(
-                None, f"已扫描 {done:,} 个条目 · {elapsed}s"
-            ),
+            on_progress=self._on_progress,
             on_error=self._on_err,
             stop_event=self.stop_event,
         )
+
+    def _stop(self) -> None:
+        self.stop_event.set()
+        self.status("正在停止…")
+        self.stop_btn.configure(state="disabled")
+
+    def _on_progress(self, done: int = 0, total: int = 0, current: str = "",
+                     elapsed: float = 0, hits=None) -> None:
+        """扫描线程每批命中都会推过来；限流刷表，避免边扫边卡界面。"""
+        if hits:
+            self._stream.extend(hits)
+        now = time.perf_counter()
+        if self._stream and now - self._paint_at >= 0.2:
+            self._flush_stream()
+        found = len(self._stream)
+        self.app.set_progress(None, f"已扫描 {done:,} 个条目 · 命中 {found:,} · {elapsed:.0f}s")
 
     def _save_cfg(self) -> None:
         cfg = self.app.config
@@ -238,36 +274,58 @@ class SearchTab(BaseTab):
         cfg.set(self.cfg_section, "min_mb", self.min_mb.get())
         cfg.set(self.cfg_section, "days", self.days.get())
         cfg.set(self.cfg_section, "content", self.content.get())
+        cfg.set(self.cfg_section, "skip_system", not self.include_sys.get())
+
+    def _flush_stream(self) -> None:
+        self._paint_at = time.perf_counter()
+        pending, self._stream = self._stream, []
+        try:
+            cap = max(1, int(self.limit.get() or 2000))
+        except ValueError:
+            cap = 2000
+        room = max(0, cap - len(self.table.rows))
+        for e in pending[:room]:
+            self.table.add(self._row(e), len(self.table.rows))
+        if len(pending) > room:
+            self._overflow += len(pending) - room
+        self.table._refresh_empty()
+        extra = f"（另有 {self._overflow:,} 个未显示）" if self._overflow else ""
+        self.summary.configure(text=f"搜索中… 已命中 {len(self.table.rows) + self._overflow:,} 个{extra}")
 
     def _after_search(self, result: SearchResult) -> None:
+        self.stop_btn.configure(state="disabled")
         self.last = result
+        self._stream.clear()
         self.results = list(result.entries)
         self._render(result.entries)
         total = sum(e.size for e in result.entries)
         parts = [f"命中 {len(result.entries)} 个", human_size(total), f"用时 {result.elapsed:.2f}s"]
         if result.timed_out:
-            parts.append("已达 5 秒上限，结果可能不全")
+            parts.append("达到时间上限，结果可能不全")
         elif result.hit_limit:
-            parts.append("已到结果上限")
+            parts.append("已到结果上限，可调大「结果上限」")
+        if getattr(self, "_dead", ""):
+            parts.append(f"跳过无法访问的盘：{self._dead}")
         self.summary.configure(text=" · ".join(parts))
-        tail = "（已达 5 秒上限，先显示已找到的）" if result.timed_out else ""
-        self.status(f"搜索完成：{len(result.entries)} 个结果，用时 {result.elapsed:.2f}s{tail}")
+        if result.hit_limit:
+            self.status(f"搜索完成：命中已达上限 {len(result.entries)} 个，用时 {result.elapsed:.2f}s")
+        else:
+            self.status(f"搜索完成：共扫描 {result.scanned:,} 个条目，命中 {len(result.entries)} 个，用时 {result.elapsed:.2f}s")
+
+    def _row(self, e: Entry) -> Row:
+        return Row(
+            {
+                "name": e.path.name,
+                "size": human_size(e.size) if not e.is_dir else "",
+                "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.mtime)) if e.mtime else "",
+                "dir": str(e.path.parent),
+            },
+            data=e,
+            numeric={"size": float(e.size)},
+        )
 
     def _render(self, entries: list[Entry]) -> None:
-        rows = [
-            Row(
-                {
-                    "name": e.path.name,
-                    "size": human_size(e.size) if not e.is_dir else "",
-                    "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.mtime)) if e.mtime else "",
-                    "dir": str(e.path.parent),
-                },
-                data=e,
-                numeric={"size": float(e.size)},
-            )
-            for e in entries
-        ]
-        self.table.set_rows(rows)
+        self.table.set_rows([self._row(e) for e in entries])
 
     # ------------------------------------------------------------ 操作
     def _path_of(self, iid: str) -> Path | None:

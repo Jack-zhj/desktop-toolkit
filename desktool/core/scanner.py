@@ -2,8 +2,10 @@
 
 原版问题：全盘扫描单线程、静默在 5 万文件处截断、没有取消机制。
 本版：
-- 搜索改为「目录批次并行 + 编译期匹配 + 时间预算」，整盘 5 秒内必返回；
-- 可取消、可限速、目录体积并行统计、跳过 junction 防环。
+- 目录批次并行 + 编译期匹配，边扫边把命中流式抛给界面（不用等扫完）；
+- 常用目录（桌面/文档/下载…）优先入队，前一两秒就能看到相关结果；
+- 默认不设时间上限，由界面「停止」按钮取消；budget_sec>0 时才做墙钟截断；
+- 跳过 junction 防环，卡住的网络盘不会拖死整次搜索。
 """
 from __future__ import annotations
 
@@ -28,16 +30,21 @@ SKIP_DIR_NAMES = {
     "$windows.~ws", "node_modules", ".git", "__pycache__", "appdata",
 }
 
-# 搜索时跳过的“又大又没用”的目录：整盘 5 秒的关键之一
-SEARCH_SKIP_DIRS = {
-    "$recycle.bin", "system volume information", "recovery", "$windows.~bt",
-    "$windows.~ws", "windows", "winsxs", "windows.old", "windowsapps",
-    "node_modules", ".git", ".svn", ".hg", "__pycache__", ".venv", "venv",
-    "site-packages", ".gradle", ".m2", "package cache", "installer",
-    "servicing", "driverstore", "assembly", "mui", "catroot", "catroot2",
+# 搜索时永远跳过的目录：全是缓存/系统垃圾，进得去也没人找
+SEARCH_SKIP_ALWAYS = {
+    "$recycle.bin", "system volume information", "winsxs", "driverstore", "servicing",
+    "$windows.~bt", "$windows.~ws", "windows.old", "node_modules", ".git", ".svn", ".hg",
+    "__pycache__", ".venv", "venv", "site-packages", ".gradle", ".m2", "package cache",
+    "installer", "catroot", "catroot2", "assembly", "mui", "recovery",
 }
+# 勾了「包含系统目录」就会进来扫的目录（默认跳过，因为它们太大）
+SEARCH_SKIP_SYSTEM = {"windows", "windowsapps", "appdata"}
 # 命中路径片段的也跳过（单靠目录名会误伤同名普通目录）
 SEARCH_SKIP_FRAGMENTS = ("\\appdata\\local\\packages\\",)
+SEARCH_SKIP_FRAGMENTS_SYSTEM = ("\\appdata\\",)
+
+# 常用目录优先入队：整盘搜索时前一两秒就能出「跟自己有关」的结果
+PRIORITY_DIRS = ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive")
 
 
 def _is_link(entry: os.DirEntry) -> bool:
@@ -115,40 +122,57 @@ def _safe(e: os.DirEntry) -> bool:
 
 
 # ------------------------------------------------------------------ 匹配器
+_WILD = ("*", "?", "[")
+
+
 def compile_matcher(patterns: str):
     """把 `*.log;*.tmp;报告*` 编译成一个低开销的匹配函数。
 
-    常见形态走 endswith/startswith（C 实现，比 fnmatch 快一个数量级），
-    只有真正带通配符的才退回正则。
+    规则（按用户直觉）：
+    - 不带通配符的词按**片段**匹配：``发票`` 能命中 ``增值税发票2024.pdf``；
+      多个片段用空格/分号隔开表示「同时包含」（AND）；
+    - 带通配符的词按通配符匹配（OR）；两者都有时，片段必须全部命中，
+      且至少命中一个通配符模式。
+    - 空串或单独的 ``*`` 表示全匹配。
+
+    常见形态走 substring/endswith/startswith（C 实现，比 fnmatch 快一个数量级），
+    只有真正复杂通配符才退回正则。
     """
-    pats = [
-        p.strip().lower()
-        for p in patterns.replace("；", ";").replace("，", ";").replace(",", ";").split(";")
-        if p.strip()
-    ]
-    if not pats or "*" in pats:
+    raw = patterns.replace("；", ";").replace("，", ";").replace(",", ";")
+    pats = [p.strip().lower() for p in raw.replace("\t", " ").split(";") if p.strip()]
+    # 片段里再按空格拆：多个词 = 同时包含
+    tokens: list[str] = []
+    for p in pats:
+        if any(ch in p for ch in _WILD):
+            tokens.append(p)
+        else:
+            tokens.extend(w for w in p.split() if w)
+    if not tokens or "*" in tokens:
         return lambda name: True
 
-    exact: set[str] = set()
+    words: list[str] = []
     suffixes: list[str] = []
     prefixes: list[str] = []
     regexes: list[re.Pattern] = []
-    for p in pats:
-        simple = not any(ch in p for ch in "*?[")
-        if simple:
-            exact.add(p)
-        elif p.startswith("*") and not any(ch in p[1:] for ch in "*?["):
+    for p in tokens:
+        if not any(ch in p for ch in _WILD):
+            words.append(p)
+        elif p.startswith("*") and not any(ch in p[1:] for ch in _WILD):
             suffixes.append(p[1:])
-        elif p.endswith("*") and not any(ch in p[:-1] for ch in "*?["):
+        elif p.endswith("*") and not any(ch in p[:-1] for ch in _WILD):
             prefixes.append(p[:-1])
         else:
             regexes.append(re.compile(fnmatch.translate(p), re.IGNORECASE))
 
     suf = tuple(suffixes)
     pre = tuple(prefixes)
+    has_wild = bool(suf or pre or regexes)
 
     def match(name: str) -> bool:
-        if name in exact:
+        for w in words:  # 片段必须全部命中
+            if w not in name:
+                return False
+        if not has_wild:
             return True
         if suf and name.endswith(suf):
             return True
@@ -161,10 +185,17 @@ def compile_matcher(patterns: str):
     return match
 
 
-def _skip_dir(name_low: str, path_low: str) -> bool:
-    if name_low in SEARCH_SKIP_DIRS:
+def _skip_dir(name_low: str, path_low: str, *, skip_system: bool = True) -> bool:
+    if name_low in SEARCH_SKIP_ALWAYS:
         return True
-    return any(frag in path_low for frag in SEARCH_SKIP_FRAGMENTS)
+    if any(frag in path_low for frag in SEARCH_SKIP_FRAGMENTS):
+        return True
+    if skip_system:
+        if name_low in SEARCH_SKIP_SYSTEM:
+            return True
+        if any(frag in path_low for frag in SEARCH_SKIP_FRAGMENTS_SYSTEM):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ 搜索
@@ -198,7 +229,7 @@ def _scan_dir(
                     if _is_link(e):
                         continue
                     low = e.name.lower()
-                    if skip_system and _skip_dir(low, e.path.lower()):
+                    if _skip_dir(low, e.path.lower(), skip_system=skip_system):
                         continue
                     if include_dirs and match(low):
                         st = e.stat(follow_symlinks=False)
@@ -227,6 +258,55 @@ def _scan_dir(
     return found, subdirs, scanned
 
 
+def _is_drive_root(p: Path) -> bool:
+    """判断是否「盘根」（C:\\、\\\\server\\share\\），而不是盘里的某个目录。"""
+    try:
+        s = os.path.normcase(os.path.abspath(str(p)))
+        a = os.path.normcase(p.anchor)
+    except (OSError, ValueError):
+        return False
+    return bool(a) and s.rstrip("\\/") == a.rstrip("\\/")
+
+
+def _seed_dirs(start: list[Path], *, priority: bool) -> list[str]:
+    """起始目录顺序：先用户常用目录，再盘根。
+
+    BFS 是按队列顺序消费的，所以把「桌面/文档/下载」放最前面，整盘搜索的头
+    一两秒命中的就是用户真正在找的东西，而不是 C:\\Temp 里的日志。
+    只在搜盘根时才插「常用目录」—— 指定了具体目录就老老实实只搜那里。
+    """
+    seeds: list[str] = []
+    seen: set[str] = set()
+
+    def add(p: Path | str) -> None:
+        s = str(p)
+        k = os.path.normcase(s)
+        if k in seen:
+            return
+        seen.add(k)
+        seeds.append(s)
+
+    drive_roots = {os.path.normcase(p.anchor) for p in start if _is_drive_root(p)}
+
+    def on_searched_drive(cand: Path) -> bool:
+        return os.path.normcase(cand.anchor) in drive_roots
+
+    if priority:
+        home = Path(os.environ.get("USERPROFILE") or Path.home())
+        for name in PRIORITY_DIRS:
+            cand = home / name
+            if _is_dir(cand) and on_searched_drive(cand):
+                add(cand)
+        public = os.environ.get("PUBLIC")
+        if public:
+            cand = Path(public) / "Desktop"
+            if _is_dir(cand) and on_searched_drive(cand):
+                add(cand)
+    for p in start:
+        add(p)
+    return seeds
+
+
 def search_files(
     root: Path | str,
     patterns: str,
@@ -238,20 +318,25 @@ def search_files(
     include_dirs: bool = False,
     skip_system: bool = True,
     limit: int = 2000,
-    budget_sec: float = 5.0,
+    budget_sec: float = 0.0,
     on_progress=None,
     should_stop=None,
     content: str = "",
+    on_batch=None,
 ) -> SearchResult:
-    """按通配符搜索文件，整盘也能在预算时间内返回。
+    """按通配符搜索文件，边扫边把命中通过 on_batch 抛给界面。
 
-    roots 非空时优先（全盘 = 多个盘根）；budget_sec 为墙钟预算，撞到就带着
-    已有结果返回，界面据此提示「已返回部分结果」。
+    roots 非空时优先（全盘 = 多个盘根）。budget_sec<=0（默认）表示不限时，
+    由调用方通过 should_stop 取消；给了正数才按墙钟截断。
+    on_batch(found: list[Entry]) 在扫描线程里被调用，界面拿到后自己排队刷新。
     """
     t0 = time.perf_counter()
     deadline = t0 + budget_sec if budget_sec and budget_sec > 0 else None
     start = [Path(p) for p in (roots or [root])]
     start = [p for p in start if _is_dir(p)]
+    # 只有「整盘 / 盘根」这种大范围搜索才跳过系统目录；用户明确指定了某个目录，
+    # 说明他就是要翻那里（包括 AppData、Windows），照样扫。
+    skip_system = bool(skip_system and any(_is_drive_root(p) for p in start))
     match = compile_matcher(patterns)
     cutoff = time.time() - newer_days * 86400 if newer_days > 0 else 0.0
     limit = max(1, int(limit))
@@ -261,12 +346,13 @@ def search_files(
         result.elapsed = time.perf_counter() - t0
         return result
 
-    frontier: deque[str] = deque(str(p) for p in start)
+    frontier: deque[str] = deque(_seed_dirs(start, priority=True))
+    visited: set[str] = {os.path.normcase(s) for s in frontier}
     stop_all = False
     last_report = 0.0
-    workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    workers = min(24, max(6, (os.cpu_count() or 4) * 3))
 
-    # 不走 with：撞到预算时必须以 wait=False 收尾，否则会等卡住的网络盘任务
+    # 不走 with：撞到预算/取消时必须以 wait=False 收尾，否则会等卡住的网络盘任务
     ex = ThreadPoolExecutor(max_workers=workers)
     try:
         while frontier:
@@ -287,26 +373,54 @@ def search_files(
                 )
                 for d in batch
             ]
+            # 没预算时也给一批留 20 秒容错：真有盘卡死就丢掉这几个目录继续推进
             wait_for = None if deadline is None else max(0.02, deadline - time.perf_counter())
+            if wait_for is None:
+                wait_for = 20.0
+            fresh: list[Entry] = []
+            consumed: set[int] = set()
+
+            def consume(fut) -> None:
+                nonlocal stop_all
+                if id(fut) in consumed:
+                    return
+                consumed.add(id(fut))
+                try:
+                    files, dirs, cnt = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("目录扫描失败: %s", exc)
+                    return
+                result.scanned += cnt
+                for e in files:
+                    result.entries.append(e)
+                    fresh.append(e)
+                for d in dirs:
+                    k = os.path.normcase(d)
+                    if k not in visited:
+                        visited.add(k)
+                        frontier.append(d)
+
             try:
                 for fut in as_completed(futs, timeout=wait_for):
-                    try:
-                        files, dirs, cnt = fut.result()
-                    except Exception as exc:  # noqa: BLE001
-                        log.debug("目录扫描失败: %s", exc)
-                        continue
-                    result.scanned += cnt
-                    result.entries.extend(files)
-                    frontier.extend(dirs)
-                    if len(result.entries) >= limit:
-                        del result.entries[limit:]
-                        result.hit_limit = True
-                        stop_all = True
-                        break
+                    consume(fut)
             except FuturesTimeout:
-                # 有目录卡住（网络盘/休眠盘）也必须按时返回
-                result.timed_out = True
-                break
+                # 有目录卡住（网络盘/休眠盘）：把已完成的收下，其余放弃，继续推进
+                for fut in futs:
+                    if fut.done():
+                        consume(fut)
+                    else:
+                        fut.cancel()
+
+            # 结果超上限不再提前收工，而是只留「最新的 limit 个」：整盘搜 *.docx
+            # 也不会被随便 500 个旧文件占满名额。
+            if len(result.entries) > limit:
+                result.hit_limit = True
+                if len(result.entries) > limit * 2:
+                    result.entries.sort(key=lambda e: e.mtime, reverse=True)
+                    del result.entries[limit:]
+
+            if fresh and on_batch:
+                on_batch(fresh)
             if stop_all:
                 break
             if deadline and time.perf_counter() > deadline:
@@ -323,6 +437,7 @@ def search_files(
         ex.shutdown(wait=False, cancel_futures=True)
 
     result.entries.sort(key=lambda e: (e.mtime, e.path.name.lower()), reverse=True)
+    del result.entries[limit:]
     result.elapsed = time.perf_counter() - t0
     if on_progress:
         on_progress(done=result.scanned, total=0, current="", elapsed=round(result.elapsed, 2))

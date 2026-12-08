@@ -47,34 +47,58 @@ def is_encrypted(path: Path) -> bool:
         return False
 
 
-def encrypt_bytes(data: bytes, password: str) -> bytes:
-    salt = os.urandom(SALT_LEN)
-    nonce = os.urandom(NONCE_LEN)
+def _seal(data: bytes, key: bytes, salt: bytes, nonce: bytes) -> bytes:
     header = MAGIC + bytes([VERSION]) + salt + nonce
-    cipher = AES.new(_key(password, salt), AES.MODE_GCM, nonce=nonce)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
     cipher.update(header)
     body, tag = cipher.encrypt_and_digest(data)
     return header + body + tag
 
 
+def encrypt_bytes(data: bytes, password: str, *, on_key=None) -> bytes:
+    salt = os.urandom(SALT_LEN)
+    nonce = os.urandom(NONCE_LEN)
+    key = _key(password, salt)
+    if on_key:
+        on_key(key)  # 逃生机制：调用方把 key 用 DPAPI 包一层存起来
+    return _seal(data, key, salt, nonce)
+
+
+def _parse(blob: bytes) -> tuple[bytes, bytes, bytes]:
+    """返回 (salt, nonce, header)；v1 或长度不足则抛错。"""
+    if blob[:4] != MAGIC:
+        raise ValueError("旧版 v1 文件只能用密码解密，不支持救援密钥")
+    ver = blob[4]
+    if ver != VERSION:
+        raise ValueError(f"不支持的文件版本: {ver}")
+    if len(blob) < 5 + SALT_LEN + NONCE_LEN + 16:
+        raise ValueError("文件已损坏（长度不足）")
+    salt = blob[5 : 5 + SALT_LEN]
+    nonce = blob[5 + SALT_LEN : 5 + SALT_LEN + NONCE_LEN]
+    return salt, nonce, blob[: 5 + SALT_LEN + NONCE_LEN]
+
+
+def _open(blob: bytes, key: bytes) -> bytes:
+    _salt, nonce, header = _parse(blob)
+    body = blob[len(header) :]
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    cipher.update(header)
+    try:
+        return cipher.decrypt_and_verify(body[:-16], body[-16:])
+    except ValueError as exc:
+        raise ValueError("密码错误或文件已被篡改") from exc
+
+
 def decrypt_bytes(blob: bytes, password: str) -> bytes:
     if blob[:4] == MAGIC:
-        ver = blob[4]
-        if ver != VERSION:
-            raise ValueError(f"不支持的文件版本: {ver}")
-        salt = blob[5 : 5 + SALT_LEN]
-        nonce = blob[5 + SALT_LEN : 5 + SALT_LEN + NONCE_LEN]
-        header = blob[: 5 + SALT_LEN + NONCE_LEN]
-        body = blob[len(header) :]
-        if len(body) < 16:
-            raise ValueError("文件已损坏（长度不足）")
-        cipher = AES.new(_key(password, salt), AES.MODE_GCM, nonce=nonce)
-        cipher.update(header)
-        try:
-            return cipher.decrypt_and_verify(body[:-16], body[-16:])
-        except ValueError as exc:
-            raise ValueError("密码错误或文件已被篡改") from exc
+        salt, _nonce, _header = _parse(blob)
+        return _open(blob, _key(password, salt))
     return _decrypt_v1(blob, password)
+
+
+def decrypt_with_key(blob: bytes, key: bytes) -> bytes:
+    """用派生好的 32 字节密钥直接解密（本机救援用，不需要密码）。"""
+    return _open(blob, key)
 
 
 def _decrypt_v1(blob: bytes, password: str) -> bytes:
@@ -105,18 +129,24 @@ def _out_name(path: Path, decrypt: bool) -> Path:
 
 
 def encrypt_file(
-    path: Path, password: str, *, keep_original: bool = True, out: Path | None = None
+    path: Path,
+    password: str,
+    *,
+    keep_original: bool = True,
+    out: Path | None = None,
+    on_key=None,
 ) -> Path:
     """加密单个文件。
 
     out 为空时写到同目录（追加 .dctf）；指定 out 时按调用方给的路径写，
     目录不存在会自动创建（加密文件集中存放时用）。
+    on_key(key_bytes) 在派生完密钥后回调一次，供调用方保存救援密钥。
     """
     p = Path(path)
     size = p.stat().st_size
     if size > MAX_INMEMORY:
         raise ValueError(f"文件过大（{size} 字节），请分卷处理")
-    blob = encrypt_bytes(p.read_bytes(), password)
+    blob = encrypt_bytes(p.read_bytes(), password, on_key=on_key)
     if out is None:
         target = _out_name(p, decrypt=False)
         if target.exists():

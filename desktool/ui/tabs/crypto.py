@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from ...core import crypto_vault, dpapi, winattr
 from ...paths import documents_dir, human_size
@@ -21,7 +21,10 @@ SECRET_KEY = "docvault"
 class CryptoTab(BaseTab):
     title = "文档加密"
     key = "crypto"
-    subtitle = "PBKDF2-HMAC-SHA256(20 万次) + AES-256-GCM；加密件集中存放，原文件隐藏，解密按原路径还原。"
+    subtitle = (
+        "PBKDF2-HMAC-SHA256(20 万次) + AES-256-GCM；加密件集中存放，原文件隐藏，解密按原路径还原。 "
+        "原文件从不删除，忘密码可一键还原；勾选救援密钥还能本机免密解密。"
+    )
 
     def build(self) -> None:
         self.paths: list[Path] = []
@@ -126,6 +129,12 @@ class CryptoTab(BaseTab):
             value=bool(self.app.config.get("crypto", "keep_encrypted", False))
         )
         check(line2, "解密后保留加密件", self.keep_enc).pack(side="left")
+        line3 = tk.Frame(opts, bg=theme.CARD)
+        line3.pack(fill="x", pady=(5, 0))
+        self.keep_rescue = tk.BooleanVar(
+            value=bool(self.app.config.get("crypto", "keep_rescue", True))
+        )
+        check(line3, "记住救援密钥（忘密码也能救）", self.keep_rescue).pack(side="left")
 
         tk.Frame(inner, height=1, bg=theme.BORDER).pack(fill="x", pady=10)
 
@@ -133,15 +142,34 @@ class CryptoTab(BaseTab):
             fill="x"
         )
         ttk.Button(inner, text="解密选中", command=self._decrypt).pack(fill="x", pady=(6, 0))
-        ttk.Button(inner, text="忘记已保存的密码", style="CardGhost.TButton", command=self._forget).pack(
+
+        rescue = tk.Frame(inner, bg=theme.CARD)
+        rescue.pack(fill="x", pady=(8, 0))
+        rescue.columnconfigure(0, weight=1, uniform="r")
+        rescue.columnconfigure(1, weight=1, uniform="r")
+        self.btn_restore = ttk.Button(
+            rescue, text="忘记密码 · 还原原件", command=self._restore
+        )
+        self.btn_restore.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.btn_rescue = ttk.Button(
+            rescue, text="本机救援解密", command=self._rescue
+        )
+        self.btn_rescue.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+
+        ttk.Button(inner, text="忘记已保存的密码", command=self._forget).pack(
             fill="x", pady=(6, 0)
         )
-        hint = theme.label(
-            inner, "加密后原文件隐藏、解密后回到原位置并恢复显示。",
+        self.hint_label = theme.label(
+            inner,
+            "加密后原文件只是「隐藏」（不删除）：忘密码可一键显示回来，"
+            "本机还能免密解密。解密后回到原位置并恢复可见。",
             bg=theme.CARD, fg=theme.FAINT, size=8, wraplength=200, justify="left",
         )
-        hint.pack(anchor="w", pady=(7, 0))
-        inner.bind("<Configure>", lambda e: hint.configure(wraplength=max(120, e.width - 4)))
+        self.hint_label.pack(anchor="w", pady=(7, 0))
+        inner.bind(
+            "<Configure>",
+            lambda e: self.hint_label.configure(wraplength=max(120, e.width - 4)),
+        )
 
         # ---- 下：处理记录
         log_card = tk.Frame(body, bg=theme.CARD, highlightthickness=1, highlightbackground=theme.BORDER)
@@ -265,23 +293,32 @@ class CryptoTab(BaseTab):
             self.info("未选择加密文件的存放目录，已取消。")
             return
         hide = True
+        rescue = bool(self.keep_rescue.get())
+        tail = (
+            "并会把救援密钥保存在本机（忘密码时可免密解密）。\n"
+            if rescue
+            else "（未勾选救援密钥，忘密码时只能靠「还原原件」找回明文）。\n"
+        )
         if not self.confirm(
             "确认加密",
             f"将加密 {len(self.paths)} 个条目（目录会递归处理）。\n\n"
             f"加密件存放：{target}\n"
-            "原文件保留在原处并设为隐藏（不删除），解密后回到原位置并恢复可见。\n继续吗？",
+            "原文件保留在原处并设为隐藏（不删除），解密后回到原位置并恢复可见。\n"
+            f"{tail}继续吗？",
         ):
             return
         self._save_secret(pwd)
         self.app.config.set("crypto", "hide_original", True)
         self.app.config.set("crypto", "keep_encrypted", bool(self.keep_enc.get()))
+        self.app.config.set("crypto", "keep_rescue", rescue)
         self.app.config.save()
         self.stop_event.clear()
         self._log(f"开始加密：{len(self.paths)} 个条目 → {target}…")
         self.runner.run(
             lambda progress=None, should_stop=None: crypto_vault.encrypt_paths(
                 list(self.paths), pwd, target,
-                hide_original=hide, on_progress=progress, should_stop=should_stop,
+                hide_original=hide, keep_rescue=rescue,
+                on_progress=progress, should_stop=should_stop,
             ),
             on_done=lambda res: self._after(res, "加密"), on_progress=self.progress,
             on_error=self._on_err, stop_event=self.stop_event,
@@ -317,9 +354,92 @@ class CryptoTab(BaseTab):
             self._log(f"  × {p.name}：{err}")
         for p, why in res.skipped[:5]:
             self._log(f"  - 跳过 {p.name}：{why}")
+
+        if action == "加密":
+            # 列表立刻换成刚生成密文：这样紧接着点「解密选中」就是解密这些密文，
+            # 而不是又对着还藏着的原文件干瞪眼（这就是之前「解密没反应」的根因）。
+            encs = [dst for _src, dst in res.outs]
+            if encs:
+                self.paths = encs
+                self._log("列表已切换为生成的加密文件，可直接点「解密选中」验证。")
+        elif action == "解密" and not res.ok and res.failed:
+            self._log("解密全部失败：可用右上「本机救援解密」或「忘记密码 · 还原原件」拿回文件。")
+
+        st = crypto_vault.vault_stats()
+        self._log(
+            f"当前记录：{st['total']} 份密文 · {st['hidden']} 个原文件仍隐藏 · "
+            f"{st['rescue']} 份带救援密钥"
+        )
         self.status(msg)
         self.paths = [p for p in self.paths if p.exists()]
         self._refresh_list()
+
+    # ------------------------------------------------------------ 逃生
+    def _scope(self) -> list[Path] | None:
+        """列表里有东西就只处理这些路径，空列表表示处理全部记录。"""
+        return list(self.paths) or None
+
+    def _restore(self) -> None:
+        """一键把加密时隐藏的原文件显示回来 —— 不需要密码。"""
+        st = crypto_vault.vault_stats()
+        if not st["total"]:
+            self.info(
+                "还没有加密记录。\n\n如果只是文件被隐藏，在资源管理器里勾上"
+                "「查看 → 显示 → 隐藏的项目」就能看到它们。"
+            )
+            return
+        msg = (
+            "加密时原文件只是被设为「隐藏」，并没有删除，所以忘密码也能这样拿回明文：\n\n"
+            f"当前记录 {st['total']} 份密文，其中 {st['hidden']} 个原文件还处于隐藏状态。\n"
+            f"{'只处理列表里这些路径下的文件。' if self.paths else '处理索引里的全部记录。'}\n\n"
+            "是否同时删除对应的加密文件？\n"
+            "   是 = 显示原文件，并删除密文（彻底放弃加密）\n"
+            "   否 = 只显示原文件，密文留着（推荐）"
+        )
+        ans = messagebox.askyesnocancel("还原原文件（不需要密码）", msg, parent=self.app.root)
+        if ans is None:
+            return
+        delete_enc = bool(ans)
+        self.stop_event.clear()
+        self._log("开始还原原文件：取消隐藏…")
+        self.runner.run(
+            lambda progress=None, should_stop=None: crypto_vault.restore_originals(
+                self._scope(), delete_encrypted=delete_enc,
+                on_progress=progress, should_stop=should_stop,
+            ),
+            on_done=lambda res: self._after(res, "还原"), on_progress=self.progress,
+            on_error=self._on_err, stop_event=self.stop_event,
+        )
+
+    def _rescue(self) -> None:
+        """本机救援：用 DPAPI 包着的救援密钥免密解密。"""
+        st = crypto_vault.vault_stats()
+        if not st["rescue"]:
+            self.info(
+                "没有可用的救援密钥。\n\n"
+                "原因通常是加密时没勾选「记住救援密钥」，或者换过电脑/重装过系统。\n"
+                "这种情况请点「忘记密码 · 还原原件」——原文件只是隐藏，并没有删除。"
+            )
+            return
+        n = len(self.paths) if self.paths else st["rescue"]
+        if not self.confirm(
+            "本机救援解密",
+            f"将用本机保存的救援密钥解密约 {n} 个文件（不需要密码）。\n\n"
+            "救援密钥由 Windows DPAPI 保护，只有本机、当前 Windows 账户能解开；"
+            "换电脑或重装系统后失效。\n继续吗？",
+        ):
+            return
+        keep = bool(self.keep_enc.get())
+        self.stop_event.clear()
+        self._log("开始本机救援解密（不需要密码）…")
+        self.runner.run(
+            lambda progress=None, should_stop=None: crypto_vault.rescue_decrypt(
+                self._scope(), keep_encrypted=keep,
+                on_progress=progress, should_stop=should_stop,
+            ),
+            on_done=lambda res: self._after(res, "救援解密"), on_progress=self.progress,
+            on_error=self._on_err, stop_event=self.stop_event,
+        )
 
     def _save_secret(self, pwd: str) -> None:
         try:

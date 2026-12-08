@@ -125,6 +125,25 @@ def _private_mb(pid: int) -> float:
     return info.PrivateUsage / 1048576
 
 
+def _tray_pid() -> int:
+    """系统里已经在跑的托盘守护（安装版自启）PID，没有则 0。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+            encoding="mbcs", errors="ignore", timeout=10,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return 0
+    for line in out.splitlines():
+        cells = [c.strip('"') for c in line.split('","')]
+        if len(cells) >= 2 and "托盘" in cells[0]:
+            try:
+                return int(cells[1])
+            except ValueError:
+                continue
+    return 0
+
+
 def main() -> int:
     app = App()
     app.root.geometry("1280x820+40+20")
@@ -619,6 +638,63 @@ def main() -> int:
         bad(f"保留加密件选项未生效：enc={enc3.exists()} origin={third.exists()}")
     tab.keep_enc.set(False)
 
+    # 6) 逃生 A：忘记密码 → 本机救援密钥免密解密
+    fourth = src_dir / "fourth.txt"
+    fourth.write_text("第四份", encoding="utf-8")
+    tab.paths = [fourth]
+    tab._refresh_list()
+    tab.keep_rescue.set(True)
+    tab.pwd.set("abc123456")
+    tab.pwd2.set("abc123456")
+    tab._encrypt()
+    wait_idle(40)
+    enc4 = store / "fourth.txt.dctf"
+    tab.paths = [enc4]
+    tab._refresh_list()
+    tab.pwd.set("wrong-password")
+    tab._decrypt()
+    wait_idle(40)
+    if enc4.is_file() and winattr.is_hidden(fourth):
+        ok("密码错误时解密失败，原文件保持不动（不会误删）")
+    else:
+        bad(f"错密码解密后状态异常：enc={enc4.exists()} hidden={winattr.is_hidden(fourth)}")
+    tab.paths = [enc4]
+    tab._refresh_list()
+    tab._rescue()
+    wait_idle(40)
+    if fourth.read_text("utf-8") == "第四份" and not winattr.is_hidden(fourth):
+        ok("本机救援解密（无需密码）成功还原并恢复可见")
+    else:
+        bad(f"救援解密失败：exists={fourth.exists()} hidden={winattr.is_hidden(fourth)}")
+
+    # 7) 逃生 B：忘记密码也没救援密钥 → 一键显示隐藏的原文件
+    fifth = src_dir / "fifth.txt"
+    fifth.write_text("第五份", encoding="utf-8")
+    tab.paths = [fifth]
+    tab._refresh_list()
+    tab.pwd.set("abc123456")
+    tab.pwd2.set("abc123456")
+    tab._encrypt()
+    wait_idle(40)
+    enc5 = store / "fifth.txt.dctf"
+    hidden_now = winattr.is_hidden(fifth) and enc5.is_file()
+    tab.paths = []
+    old_anc = messagebox.askyesnocancel
+    messagebox.askyesnocancel = lambda *a, **k: False  # 只显示原件，保留密文
+    try:
+        tab._restore()
+        wait_idle(40)
+    finally:
+        messagebox.askyesnocancel = old_anc
+    if hidden_now and not winattr.is_hidden(fifth) and fifth.read_text("utf-8") == "第五份":
+        ok("「忘记密码 · 还原原件」把隐藏的原文件显示回来（不需要密码）")
+    else:
+        bad(f"一键还原失败：hidden={winattr.is_hidden(fifth)} exists={fifth.exists()}")
+    if enc5.is_file() and (store / "还原说明.txt").is_file():
+        ok("还原时保留密文，并在存放目录留下《还原说明.txt》")
+    else:
+        bad(f"还原后密文/说明文件缺失：enc={enc5.exists()}")
+
     # ---------------- 界面稳定（防闪动）
     print("\n[10] 界面稳定（防闪动）")
     # 1) 忙碌态/进度条出现不能让状态栏或内容区长高变矮
@@ -726,6 +802,21 @@ def main() -> int:
         bad("缺少 assets/tray_stub.exe，托盘常驻无法验证")
     elif not held:
         bad("窗口互斥体被占用（另有界面在跑），跳过托盘联动测试")
+    elif _tray_pid():
+        # 机器上已经有托盘守护在跑（安装版开自启就会出现）：复用现有的验证，
+        # 此时新起一个副本本来就该立刻退出，不能算失败。
+        pid = _tray_pid()
+        priv = _private_mb(pid)
+        if 0 < priv <= 10:
+            ok(f"托盘守护已在常驻（自启），私有内存 {priv:.1f} MB（目标 ≤ 10 MB）")
+        else:
+            bad(f"托盘守护私有内存 {priv:.1f} MB，超出 10 MB")
+        if instance.tray_running():
+            ok("界面侧能检测到已在运行的托盘守护")
+        else:
+            bad("界面侧检测不到已在运行的托盘守护")
+        ok("托盘单实例已在生效（副本启动即让位），本次跳过重复启动联调")
+        instance.release()
     else:
         work = Path(tempfile.mkdtemp(prefix="audit_stub_"))
         shutil.copy2(stub_src, work / "桌面小工具_托盘.exe")

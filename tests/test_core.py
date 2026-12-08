@@ -446,6 +446,108 @@ def test_crypto_vault_decrypt_always_visible():
         assert not winattr.is_hidden(f), "解密不该把原文件重新设成隐藏"
 
 
+def test_search_substring_matching():
+    """不带通配符的关键词按片段匹配：输入「发票」要能找到「增值税发票2024.pdf」。"""
+    m = scanner.compile_matcher("发票")
+    assert m("增值税发票2024.pdf")
+    assert not m("报销单.pdf")
+    # 多个词（空格/分号）表示同时包含
+    m2 = scanner.compile_matcher("报告 2024")
+    assert m2("2024年度报告.docx") and not m2("2024年度计划.docx")
+    m3 = scanner.compile_matcher("发票;*.pdf")
+    assert m3("增值税发票.pdf") and not m3("增值税发票.docx")
+    # 空 / * 表示不过滤
+    assert scanner.compile_matcher("")("任意名字.bin")
+    assert scanner.compile_matcher("*")("任意名字.bin")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "增值税发票2024.pdf").write_bytes(b"0" * 8)
+        (root / "年度报告 2024.docx").write_bytes(b"0" * 8)
+        (root / "其他.txt").write_bytes(b"0" * 8)
+        hit = scanner.search_files(root, "发票")
+        assert [e.path.name for e in hit.entries] == ["增值税发票2024.pdf"], hit.entries
+        # 流式回调必须真的被调用
+        got: list[int] = []
+        scanner.search_files(root, "*.txt", on_batch=lambda items: got.append(len(items)))
+        assert got, "on_batch 没有被调用"
+
+
+def test_crypto_vault_decrypt_selected_origin():
+    """用户把「还藏着的原文件」加进列表点解密，也要能找到密文并还原。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "原件.txt"
+        f.write_text("hello", encoding="utf-8")
+        store = root / "vault"
+
+        assert crypto_vault.encrypt_paths([f], "pwd123456", store).ok
+        assert winattr.is_hidden(f)
+
+        # 直接选原路径解密（之前这里会静默返回 0 个，文件一直藏着）
+        res = crypto_vault.decrypt_paths([f], "pwd123456")
+        assert len(res.ok) == 1, (res.ok, res.failed, res.skipped)
+        assert f.read_text("utf-8") == "hello"
+        assert not winattr.is_hidden(f)
+        assert not list(store.rglob("*.dctf"))
+
+
+def test_crypto_vault_escape_hatches():
+    """忘密码两条路：本机救援密钥免密解密 / 一键还原隐藏的原文件。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "机密.txt"
+        f.write_text("payload", encoding="utf-8")
+        store = root / "vault"
+
+        res = crypto_vault.encrypt_paths([f], "right-password", store)
+        assert res.ok
+        st = crypto_vault.vault_stats()
+        assert st["total"] == 1 and st["hidden"] == 1 and st["rescue"] == 1, st
+
+        # 1) 错密码解密必然失败，且文件仍隐藏（此时不该动它）
+        bad = crypto_vault.decrypt_paths([store], "wrong-password")
+        assert not bad.ok and bad.failed
+        assert winattr.is_hidden(f)
+
+        # 2) 本机救援：不需要密码
+        rescue = crypto_vault.rescue_decrypt()
+        assert len(rescue.ok) == 1, rescue.failed
+        assert f.read_text("utf-8") == "payload"
+        assert not winattr.is_hidden(f)
+
+        # 3) 再加密一次，然后一键还原（此时没人记得密码）
+        assert crypto_vault.encrypt_paths([f], "forgotten", store).ok
+        assert winattr.is_hidden(f)
+        back = crypto_vault.restore_originals()
+        assert len(back.ok) == 1, back.failed
+        assert not winattr.is_hidden(f)
+        assert f.read_text("utf-8") == "payload"
+        assert list(store.rglob("*.dctf")), "还原默认应保留密文"
+        # 存放目录里要有可照抄的还原说明
+        assert (store / "还原说明.txt").is_file()
+
+
+def test_crypto_vault_no_rescue_key():
+    """关掉救援密钥时，索引里不该留密钥，救援解密要明确失败。"""
+    if os.name != "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "x.txt"
+        f.write_text("x", encoding="utf-8")
+        store = root / "vault"
+        assert crypto_vault.encrypt_paths([f], "pwd123456", store, keep_rescue=False).ok
+        assert crypto_vault.vault_stats()["rescue"] == 0
+        r = crypto_vault.rescue_decrypt()
+        assert not r.ok and r.failed
+        assert crypto_vault.restore_originals().ok
+
+
 def test_autostart_command():
     """自启优先指向托盘守护；没有守护时退回「界面进程 + --silent」。"""
     from desktool.services import autostart
