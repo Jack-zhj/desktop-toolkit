@@ -796,6 +796,75 @@ def main() -> int:
     win.destroy()
     pump(0.2)
 
+    # 7) 最大化后窗口必须钉死：系统发来的 SC_MOVE / SC_SIZE 一律不进移动循环
+    from desktool.ui import winlock as winlock_mod
+
+    lock = getattr(app, "winlock", None)
+    if lock is None or not lock.installed:
+        bad("窗口锁定没有装上：最大化后拖标题栏会被系统还原并跟随鼠标")
+    else:
+        try:
+            app.root.deiconify()
+            app.root.state("zoomed")
+            pump(0.5)
+        except tk.TclError as exc:  # noqa: PERF203
+            bad(f"无法进入最大化：{exc}")
+        if not winlock_mod.is_zoomed(app.root):
+            bad("窗口没有真的最大化，跳过拖动锁定验证")
+        else:
+            from ctypes import wintypes as _wt
+
+            user32 = ctypes.windll.user32
+            user32.PostMessageW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+            user32.PostMessageW.restype = _wt.BOOL
+            user32.GetWindowRect.argtypes = [_wt.HWND, ctypes.POINTER(_wt.RECT)]
+            user32.GetWindowRect.restype = _wt.BOOL
+            hwnd = _wt.HWND(lock.hwnd)
+
+            def _rect() -> tuple[int, int, int, int]:
+                r = _wt.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
+                return (r.left, r.top, r.right, r.bottom)
+
+            before = _rect()
+            n0 = lock.blocked
+            # 异步投递，等同于按住标题栏/边缘拖动时系统发的那两条命令
+            for sc in (0xF010, 0xF000):
+                user32.PostMessageW(hwnd, 0x0112, sc, 0)
+            pump(0.6)
+            after = _rect()
+            if before == after and winlock_mod.is_zoomed(app.root) and lock.blocked >= n0 + 2:
+                ok(
+                    f"最大化后拖动/缩放被拦下：窗口 {before[2] - before[0]}×{before[3] - before[1]} "
+                    f"原地不动（拦截 {lock.blocked - n0} 次）"
+                )
+            else:
+                bad(
+                    f"最大化后窗口仍被拖动：{before} → {after}，"
+                    f"拦截 {lock.blocked - n0} 次，状态={app.root.state()}"
+                )
+
+        # 8) 最大化状态下被托盘唤醒，不该被压回普通尺寸
+        try:
+            app.root.state("zoomed")
+            pump(0.4)
+            app.root.withdraw()
+            pump(0.25)
+            app.show_window()
+            pump(0.6)
+            if winlock_mod.is_zoomed(app.root):
+                ok("托盘唤醒后仍保持最大化，不会缩回普通尺寸")
+            else:
+                bad(f"唤醒后窗口被压成 {app.root.state()}，最大化状态丢失")
+        except tk.TclError as exc:  # noqa: PERF203
+            bad(f"唤醒保持最大化验证异常：{exc}")
+        finally:
+            try:
+                app.root.state("normal")
+                pump(0.35)
+            except tk.TclError:
+                pass
+
     # ---------------- 托盘常驻（原生守护）与内存
     print("\n[11] 托盘常驻与内存占用")
     stub_src = ROOT / "assets" / "tray_stub.exe"

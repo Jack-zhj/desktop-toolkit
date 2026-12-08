@@ -16,6 +16,7 @@ from ..paths import data_dir, desktop_dir, is_admin, resource_path
 from ..services import instance
 from . import theme
 from .taskrunner import TaskRunner
+from .winlock import WindowLock
 
 log = get("app")
 
@@ -64,6 +65,7 @@ class App:
         self.root.configure(bg=theme.BG)
         self.config = config
         self._quitting = False
+        self._last_state = "normal"   # 最近一次非最小化状态（normal / zoomed）
         if hidden:
             self.root.withdraw()
         theme.setup(self.root)
@@ -82,10 +84,14 @@ class App:
         self._build_status()
         self._build_main()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Configure>", self._on_configure, add="+")
         self.root.bind("<Control-l>", lambda _e: self._open_log())
         for i, (key, *_rest) in enumerate(TABS, start=1):
             self.root.bind(f"<Control-Key-{i}>", lambda _e, k=key: self.goto(k))
         self._center()
+        # 最大化后禁止鼠标拖动（拖标题栏会被系统还原并跟随鼠标，见 winlock）
+        self.winlock = WindowLock(self.root)
+        self.winlock.install()
         self.goto("organize")
         self.root.after(200, self._tick)
         log.info(
@@ -317,6 +323,17 @@ class App:
         self.set_status("正在取消…")
 
     # ------------------------------------------------------------ 托盘唤醒
+    def _on_configure(self, event=None) -> None:
+        """记住最近一次 normal / zoomed：最小化后再唤醒别把最大化窗口压小。"""
+        if event is not None and event.widget is not self.root:
+            return
+        try:
+            state = str(self.root.state())
+        except tk.TclError:
+            return
+        if state in ("normal", "zoomed"):
+            self._last_state = state
+
     def _tick(self) -> None:
         """托盘守护进程发来「把窗口叫出来」时，把窗口抬到前台。"""
         try:
@@ -332,7 +349,11 @@ class App:
     def show_window(self) -> None:
         try:
             self.root.deiconify()
-            self.root.state("normal")
+            if self._last_state == "zoomed":
+                # 原来就是最大化：唤醒后继续保持最大化，不要缩回普通尺寸
+                self.root.state("zoomed")
+            elif self.root.state() not in ("normal", "zoomed"):
+                self.root.state("normal")
             self.root.lift()
             self.root.focus_force()
         except tk.TclError:
@@ -353,6 +374,10 @@ class App:
         self._quitting = True
         self._save_window()
         instance.release()
+        try:
+            self.winlock.uninstall()   # 先恢复窗口过程再销毁，避免回调悬空
+        except Exception:  # noqa: BLE001
+            log.debug("卸载窗口锁定失败")
         try:
             self.runner.shutdown()
         except Exception:  # noqa: BLE001
