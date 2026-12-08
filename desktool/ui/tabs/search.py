@@ -47,9 +47,9 @@ class SearchTab(BaseTab):
         card = self.card(expand=False, pady=(0, 10))
         body = card.body
 
-        # ---- 搜索范围：盘符 / 全盘 / 自定义
+        # ---- 搜索范围：盘符 / 全盘（第一行），自定义目录（第二行，输入框不拉满）
         scope = tk.Frame(body, bg=theme.CARD)
-        scope.pack(fill="x", pady=(0, 12))
+        scope.pack(fill="x", pady=(0, 8))
         form_label(scope, "搜索范围", width=68).pack(side="left", padx=(0, 12))
         drives = [str(p) for p in exist_drives()] or [str(system_drive())]
         default_drive = str(cfg.get("drive") or "")
@@ -65,28 +65,31 @@ class SearchTab(BaseTab):
             scope, text="指定盘符", value="drive", variable=self.scope_var,
             style="Card.TRadiobutton", command=self._sync_scope,
         )
-        self.rb_drive.pack(side="left", padx=(0, 4))
+        self.rb_drive.pack(side="left", padx=(0, 8))
         self.drive_box = ttk.Combobox(
             scope, textvariable=self.drive_var, values=drives, width=7, state="readonly",
         )
-        self.drive_box.pack(side="left", padx=(0, 16))
+        self.drive_box.pack(side="left", padx=(0, 22))
 
         self.rb_all = ttk.Radiobutton(
             scope, text="全盘（所有本地盘）", value="all", variable=self.scope_var,
             style="Card.TRadiobutton", command=self._sync_scope,
         )
-        self.rb_all.pack(side="left", padx=(0, 16))
+        self.rb_all.pack(side="left")
 
+        custom = tk.Frame(body, bg=theme.CARD)
+        custom.pack(fill="x", pady=(0, 12))
+        tk.Frame(custom, bg=theme.CARD, width=80, height=1).pack(side="left")
         self.rb_custom = ttk.Radiobutton(
-            scope, text="自定义目录", value="custom", variable=self.scope_var,
+            custom, text="自定义目录", value="custom", variable=self.scope_var,
             style="Card.TRadiobutton", command=self._sync_scope,
         )
-        self.rb_custom.pack(side="left", padx=(0, 6))
-        self.dir_entry = ttk.Entry(scope, textvariable=self.dir_var, width=36)
-        self.dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.rb_custom.pack(side="left", padx=(0, 8))
+        self.dir_entry = ttk.Entry(custom, textvariable=self.dir_var, width=40)
+        self.dir_entry.pack(side="left")
         self.dir_entry.bind("<FocusIn>", lambda _e: self._mark_custom())
-        self.browse_btn = ttk.Button(scope, text="浏览", width=6, command=self._browse)
-        self.browse_btn.pack(side="left")
+        self.browse_btn = ttk.Button(custom, text="浏览", width=6, command=self._browse)
+        self.browse_btn.pack(side="left", padx=(8, 0))
 
         # ---- 条件
         form = tk.Frame(body, bg=theme.CARD)
@@ -114,13 +117,7 @@ class SearchTab(BaseTab):
         act = tk.Frame(body, bg=theme.CARD)
         act.pack(fill="x", pady=(12, 0))
         self.include_sys = tk.BooleanVar(value=not bool(cfg.get("skip_system", True)))
-        check(
-            act, "包含系统目录（Windows / AppData，扫描更慢）", self.include_sys,
-        ).pack(side="left")
-        theme.label(
-            act, "留空 = 不按名字过滤；不限时，边扫边出结果，扫完自动收尾",
-            bg=theme.CARD, fg=theme.FAINT, size=8,
-        ).pack(side="left", padx=(14, 0))
+        # 先摆右边的按钮再摆左边的勾选/提示：窄窗口下按钮不会被提示文字挤出边界
         ttk.Button(act, text="开始搜索", style="Primary.TButton", command=self._on_search).pack(
             side="right"
         )
@@ -128,6 +125,14 @@ class SearchTab(BaseTab):
             act, text="停止", style="CardGhost.TButton", command=self._stop, state="disabled"
         )
         self.stop_btn.pack(side="right", padx=(0, 6))
+        check(
+            act, "包含系统目录（Windows / AppData，扫描更慢）", self.include_sys,
+        ).pack(side="left")
+        self.act_hint = theme.label(
+            act, "不限时 · 边扫边出结果",
+            bg=theme.CARD, fg=theme.FAINT, size=8,
+        )
+        self.act_hint.pack(side="left", padx=(14, 0))
 
         # ---- 结果卡
         res = self.card(expand=True, pady=(0, 14))
