@@ -5,6 +5,7 @@ import os
 import time
 import tkinter as tk
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import ttk
 
 from ...core.models import Entry, SearchResult
@@ -13,7 +14,7 @@ from ...paths import exist_drives, human_size, system_drive
 from .. import theme
 from ..base import BaseTab
 from ..fileops import FileActions, can_open_file, open_file, reveal
-from ..widgets import Row, TreeTable, check, form_label
+from ..widgets import Row, TreeTable, check, elide, form_label
 
 COLS = [
     ("name", "文件名", 250, "w"),
@@ -21,6 +22,11 @@ COLS = [
     ("mtime", "修改时间", 158, "center"),
     ("dir", "所在目录", 430, "w"),
 ]
+
+
+def _vsep(parent) -> None:
+    """工具条里的分组竖线：把「查看 / 编辑 / 危险」三组按钮隔开。"""
+    tk.Frame(parent, width=1, bg=theme.BORDER).pack(side="left", fill="y", padx=7, pady=3)
 
 
 class SearchTab(BaseTab):
@@ -47,9 +53,9 @@ class SearchTab(BaseTab):
         card = self.card(expand=False, pady=(0, 10))
         body = card.body
 
-        # ---- 搜索范围：盘符 / 全盘（第一行），自定义目录（第二行，输入框不拉满）
+        # ---- 搜索范围：三个互斥选项排一行，参数紧跟自己的选项
         scope = tk.Frame(body, bg=theme.CARD)
-        scope.pack(fill="x", pady=(0, 8))
+        scope.pack(fill="x", padx=16, pady=(14, 0))
         form_label(scope, "搜索范围", width=68).pack(side="left", padx=(0, 12))
         drives = [str(p) for p in exist_drives()] or [str(system_drive())]
         default_drive = str(cfg.get("drive") or "")
@@ -67,39 +73,46 @@ class SearchTab(BaseTab):
         )
         self.rb_drive.pack(side="left", padx=(0, 8))
         self.drive_box = ttk.Combobox(
-            scope, textvariable=self.drive_var, values=drives, width=7, state="readonly",
+            scope, textvariable=self.drive_var, values=drives, width=6, state="readonly",
         )
-        self.drive_box.pack(side="left", padx=(0, 22))
+        self.drive_box.pack(side="left", padx=(0, 30))
 
         self.rb_all = ttk.Radiobutton(
             scope, text="全盘（所有本地盘）", value="all", variable=self.scope_var,
             style="Card.TRadiobutton", command=self._sync_scope,
         )
-        self.rb_all.pack(side="left")
+        self.rb_all.pack(side="left", padx=(0, 30))
 
-        custom = tk.Frame(body, bg=theme.CARD)
-        custom.pack(fill="x", pady=(0, 12))
-        tk.Frame(custom, bg=theme.CARD, width=80, height=1).pack(side="left")
         self.rb_custom = ttk.Radiobutton(
-            custom, text="自定义目录", value="custom", variable=self.scope_var,
+            scope, text="自定义目录", value="custom", variable=self.scope_var,
             style="Card.TRadiobutton", command=self._sync_scope,
         )
-        self.rb_custom.pack(side="left", padx=(0, 8))
-        self.dir_entry = ttk.Entry(custom, textvariable=self.dir_var, width=40)
-        self.dir_entry.pack(side="left")
-        self.dir_entry.bind("<FocusIn>", lambda _e: self._mark_custom())
-        self.browse_btn = ttk.Button(custom, text="浏览", width=6, command=self._browse)
-        self.browse_btn.pack(side="left", padx=(8, 0))
+        self.rb_custom.pack(side="left")
 
-        # ---- 条件
+        # ---- 目录路径：与上一行共用 68px 标签列，输入框吃掉剩余宽度
+        prow = tk.Frame(body, bg=theme.CARD)
+        prow.pack(fill="x", padx=16, pady=(8, 0))
+        prow.columnconfigure(0, minsize=68)
+        prow.columnconfigure(1, weight=1)
+        form_label(prow, "目录路径", width=68).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.dir_entry = ttk.Entry(prow, textvariable=self.dir_var)
+        self.dir_entry.grid(row=0, column=1, sticky="ew")
+        self.dir_entry.bind("<FocusIn>", lambda _e: self._mark_custom())
+        self.browse_btn = ttk.Button(prow, text="浏览", width=6, command=self._browse)
+        self.browse_btn.grid(row=0, column=2, padx=(8, 0))
+
+        tk.Frame(body, height=1, bg=theme.BORDER).pack(fill="x", pady=(14, 12))
+
+        # ---- 检索条件：数字类字段等宽，文字类字段分摊剩余宽度
         form = tk.Frame(body, bg=theme.CARD)
-        form.pack(fill="x")
+        form.pack(fill="x", padx=16)
+        # (标题, 最小像素宽, 拉伸权重)：权重 0 的列固定宽度，三个数字框才能一样宽
         specs = [
-            ("文件名 / 关键词", 18),
-            ("大于 (MB)", 8),
-            ("最近 (天)", 8),
-            ("包含内容", 16),
-            ("结果上限", 8),
+            ("文件名 / 关键词", 170, 3),
+            ("大于 (MB)", 112, 0),
+            ("最近 (天)", 112, 0),
+            ("包含内容", 150, 2),
+            ("结果上限", 112, 0),
         ]
         self.pattern = tk.StringVar(value=str(cfg.get("pattern") or ""))
         self.min_mb = tk.StringVar(value=str(cfg.get("min_mb") or ""))
@@ -107,58 +120,69 @@ class SearchTab(BaseTab):
         self.content = tk.StringVar(value=str(cfg.get("content") or ""))
         self.limit = tk.StringVar(value=str(cfg.get("limit") or 2000))
         variables = [self.pattern, self.min_mb, self.days, self.content, self.limit]
-        for i, ((title, width), var) in enumerate(zip(specs, variables)):
+        GAP = 14
+        for i, ((title, minw, weight), var) in enumerate(zip(specs, variables)):
+            pad = GAP if i < len(specs) - 1 else 0
+            # 列宽 = 输入框宽 + 右侧间距（grid 的 padx 是从列宽里扣的，
+            # 不把这 14px 算进 minsize，三个数字框会差出 14px）
+            form.columnconfigure(i, minsize=minw + pad, weight=weight)
             col = tk.Frame(form, bg=theme.CARD)
-            col.grid(row=0, column=i, sticky="ew", padx=(0, 10))
-            theme.label(col, title, bg=theme.CARD, fg=theme.MUTED, size=8).pack(anchor="w", pady=(0, 4))
-            ttk.Entry(col, textvariable=var, width=width).pack(fill="x")
-            form.columnconfigure(i, weight=1)
+            col.grid(row=0, column=i, sticky="ew", padx=(0, pad))
+            theme.label(col, title, bg=theme.CARD, fg=theme.MUTED, size=8).pack(
+                anchor="w", pady=(0, 4)
+            )
+            # width=1：输入框默认 20 字符会把自己的「期望宽度」顶成 220px，
+            # 列宽就由它说了算，于是五列宽度乱套；置 1 后完全听 grid 分配。
+            ttk.Entry(col, textvariable=var, width=1).pack(fill="x")
 
+        # ---- 执行行：勾选在左，主/次按钮靠右
         act = tk.Frame(body, bg=theme.CARD)
-        act.pack(fill="x", pady=(12, 0))
-        self.include_sys = tk.BooleanVar(value=not bool(cfg.get("skip_system", True)))
-        # 先摆右边的按钮再摆左边的勾选/提示：窄窗口下按钮不会被提示文字挤出边界
+        act.pack(fill="x", padx=16, pady=(14, 14))
         ttk.Button(act, text="开始搜索", style="Primary.TButton", command=self._on_search).pack(
             side="right"
         )
         self.stop_btn = ttk.Button(
             act, text="停止", style="CardGhost.TButton", command=self._stop, state="disabled"
         )
-        self.stop_btn.pack(side="right", padx=(0, 6))
+        self.stop_btn.pack(side="right", padx=(0, 8))
+        self.include_sys = tk.BooleanVar(value=not bool(cfg.get("skip_system", True)))
         check(
             act, "包含系统目录（Windows / AppData，扫描更慢）", self.include_sys,
         ).pack(side="left")
-        self.act_hint = theme.label(
-            act, "不限时 · 边扫边出结果",
-            bg=theme.CARD, fg=theme.FAINT, size=8,
-        )
-        self.act_hint.pack(side="left", padx=(14, 0))
 
-        # ---- 结果卡
+        # ---- 结果卡：按钮按「查看 / 编辑 / 危险」分组，统计靠右
+        # 先 pack 右侧统计：它会先拿到自己的宽度，按钮再分剩下的，窗口拉窄也不会切按钮
         res = self.card(expand=True, pady=(0, 14))
         bar = tk.Frame(res.body, bg=theme.CARD)
-        bar.pack(fill="x", padx=14, pady=(12, 6))
+        bar.pack(fill="x", padx=16, pady=(12, 10))
         left = tk.Frame(bar, bg=theme.CARD)
         left.pack(side="left")
+        # 统计按「剩余宽度」排版并自动省略：给死宽度的话，窄窗口里长句子会把
+        # 左边按钮顶出边界，出现文字压在按钮上的重影
+        self._summary_full = "还没有搜索"
+        self.summary = theme.label(bar, self._summary_full, bg=theme.CARD, fg=theme.MUTED, size=9)
+        self.summary.configure(anchor="e")
+        self.summary.pack(side="right", fill="x", expand=True, padx=(12, 0))
+        self._summary_font = tkfont.Font(font=theme.f(9))
+        self.summary.bind("<Configure>", self._fit_summary)
+
         ttk.Button(left, text="打开", style="CardGhost.TButton", command=self._open).pack(
-            side="left", padx=(0, 4)
+            side="left", padx=(0, 6)
         )
         ttk.Button(left, text="打开所在目录", style="CardGhost.TButton", command=self._open_dir).pack(
-            side="left", padx=(0, 4)
+            side="left", padx=(0, 6)
         )
+        _vsep(left)
         ttk.Button(left, text="重命名", style="CardGhost.TButton", command=self._rename).pack(
-            side="left", padx=(0, 4)
+            side="left", padx=(0, 6)
         )
         ttk.Button(left, text="移动到", style="CardGhost.TButton", command=self._move).pack(
-            side="left", padx=(0, 4)
+            side="left"
         )
-        ttk.Button(left, text="删除选中", style="Danger.TButton", command=self._delete).pack(
-            side="left", padx=(8, 0)
+        _vsep(left)
+        ttk.Button(left, text="删除选中", style="CardDanger.TButton", command=self._delete).pack(
+            side="left"
         )
-        # 统计单独占一行：命中数/大小/耗时/上限提示都可能很长，挤在按钮右边会被裁掉
-        self.summary = theme.label(res.body, "还没有搜索", bg=theme.CARD, fg=theme.MUTED, size=9)
-        self.summary.configure(anchor="e")
-        self.summary.pack(fill="x", padx=14, pady=(0, 8))
 
         tk.Frame(res.body, height=1, bg=theme.BORDER).pack(fill="x")
 
@@ -180,8 +204,10 @@ class SearchTab(BaseTab):
 
     # ------------------------------------------------------------ 范围
     def _sync_scope(self) -> None:
+        """按所选范围启用/禁用各自参数：不可用的控件置灰，一眼能看出当前生效的是哪个。"""
         mode = self.scope_var.get()
         self.drive_box.configure(state="readonly" if mode == "drive" else "disabled")
+        self.dir_entry.configure(state="normal" if mode == "custom" else "disabled")
 
     def _mark_custom(self) -> None:
         """点了目录输入框就自动切到「自定义目录」，少一步操作。"""
@@ -238,7 +264,7 @@ class SearchTab(BaseTab):
         self._paint_at = 0.0
         self.table.clear()
         self.status("搜索中…（可随时点停止，结果边扫边出）")
-        self.summary.configure(text="搜索中…")
+        self._set_summary("搜索中…")
         pat = self.pattern.get().strip()
         needle = self.content.get().strip()
         skip_sys = not self.include_sys.get()
@@ -287,6 +313,19 @@ class SearchTab(BaseTab):
         cfg.set(self.cfg_section, "content", self.content.get())
         cfg.set(self.cfg_section, "skip_system", not self.include_sys.get())
 
+    def _set_summary(self, text: str) -> None:
+        self._summary_full = text
+        self._fit_summary()
+
+    def _fit_summary(self, _event=None) -> None:
+        """按当前可用宽度省略统计文字，宁可尾巴带「…」也不压到按钮上。"""
+        avail = self.summary.winfo_width() - 6
+        if avail <= 40:
+            return
+        text = elide(self._summary_full, avail, self._summary_font.measure)
+        if text != self.summary.cget("text"):
+            self.summary.configure(text=text)
+
     def _flush_stream(self) -> None:
         self._paint_at = time.perf_counter()
         pending, self._stream = self._stream, []
@@ -301,7 +340,7 @@ class SearchTab(BaseTab):
             self._overflow += len(pending) - room
         self.table._refresh_empty()
         extra = f"（另有 {self._overflow:,} 个未显示）" if self._overflow else ""
-        self.summary.configure(text=f"搜索中… 已命中 {len(self.table.rows) + self._overflow:,} 个{extra}")
+        self._set_summary(f"搜索中… 已命中 {len(self.table.rows) + self._overflow:,} 个{extra}")
 
     def _after_search(self, result: SearchResult) -> None:
         self.stop_btn.configure(state="disabled")
@@ -310,22 +349,30 @@ class SearchTab(BaseTab):
         self._hits = len(result.entries)
         self.results = list(result.entries)
         self._render(result.entries)
+        # 工具条右侧只放一句短的（太长会把按钮挤掉），细节都进底部状态栏
         total = sum(e.size for e in result.entries)
-        parts = [f"命中 {len(result.entries)} 个", human_size(total), f"用时 {result.elapsed:.2f}s"]
-        if result.timed_out:
-            parts.append("达到时间上限，结果可能不全")
-        elif result.hit_limit:
-            parts.append("已到结果上限，可调大「结果上限」")
+        notes = []
+        if result.hit_limit:
+            notes.append("已达上限")
         if getattr(self, "_dead", ""):
-            parts.append(f"跳过无法访问的盘：{self._dead}")
-        self.summary.configure(text=" · ".join(parts))
+            notes.append("已跳过打不开的盘")
+        text = f"命中 {len(result.entries)} 个 · {human_size(total)} · {result.elapsed:.2f}s"
+        if notes:
+            text += "（" + "，".join(notes) + "）"
+        self._set_summary(text)
+
         head = "已停止" if result.cancelled else "搜索完成"
         if result.hit_limit:
-            tail = f"命中已达上限 {len(result.entries)} 个 · 用时 {result.elapsed:.2f}s"
+            detail = f"{head}：命中已达上限 {len(result.entries)} 个 · 用时 {result.elapsed:.2f}s，可调大「结果上限」"
         else:
-            tail = f"命中 {len(result.entries)} 个 · 扫了 {result.scanned:,} 个条目 · 用时 {result.elapsed:.2f}s（不限时）"
+            detail = (
+                f"{head}：命中 {len(result.entries)} 个 · 扫了 {result.scanned:,} 个条目 · "
+                f"用时 {result.elapsed:.2f}s（不限时）"
+            )
+        if getattr(self, "_dead", ""):
+            detail += f" · 跳过无法访问的盘：{self._dead}"
         self.app.set_progress(None, "")
-        self.status(f"{head}：{tail}")
+        self.status(detail)
 
     def _row(self, e: Entry) -> Row:
         return Row(
@@ -411,7 +458,7 @@ class SearchTab(BaseTab):
         self.results = alive
         self._render(alive)
         total = sum(e.size for e in alive)
-        self.summary.configure(text=f"命中 {len(alive)} 个 · {human_size(total)}")
+        self._set_summary(f"命中 {len(alive)} 个 · {human_size(total)}")
 
     def _on_err(self, exc: BaseException) -> None:
         self.status("搜索失败")

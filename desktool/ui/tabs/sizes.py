@@ -77,8 +77,9 @@ class SizeTab(BaseTab):
         ttk.Button(left, text="移动到", style="CardGhost.TButton", command=self._move).pack(
             side="left", padx=(0, 4)
         )
-        ttk.Button(left, text="删除选中", style="Danger.TButton", command=self._delete).pack(
-            side="left", padx=(8, 0)
+        # 与其它扁平工具条按钮同高，避免一排按钮里冒出一个更高的方块
+        ttk.Button(left, text="删除选中", style="CardDanger.TButton", command=self._delete).pack(
+            side="left", padx=(10, 0)
         )
 
         foot = tk.Frame(card.body, bg=theme.CARD)

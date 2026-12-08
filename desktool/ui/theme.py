@@ -114,8 +114,12 @@ def setup(root: tk.Tk) -> ttk.Style:
     style.configure("Accent.TLabel", background=CARD, foreground=ACCENT, font=f(10, "bold"))
 
     # --- 按钮：统一 32px 高
+    # width=0 很关键：Windows 的 vista 主题默认给 TButton 设了 -width -11
+    # （「最少 11 字符宽」），于是「打开」这种两个字的按钮也被撑到 117px，
+    # 一排按钮之间全是空白，看着又松又乱。置 0 后按钮按文字自然收缩，
+    # 子样式（Primary/Danger/CardGhost…）都从这里继承。
     style.configure(
-        "TButton", padding=(13, 6), background=CARD, foreground=TEXT,
+        "TButton", width=0, padding=(13, 6), background=CARD, foreground=TEXT,
         bordercolor=BORDER_STRONG, lightcolor=CARD, darkcolor=CARD,
         relief="solid", borderwidth=1, focusthickness=0, font=f(10),
     )
@@ -167,6 +171,19 @@ def setup(root: tk.Tk) -> ttk.Style:
         background=[("active", "#eef1f5"), ("pressed", "#e6eaf0")],
         foreground=[("active", TEXT)],
     )
+    # 工具条里的「删除」：和 CardGhost 同高度、同内距，只是描边与文字用红色，
+    # 避免一排扁平按钮里突然冒出一个高 6px 的方块。
+    style.configure(
+        "CardDanger.TButton", padding=(9, 5), background=CARD, foreground=DANGER,
+        bordercolor="#f0d2d2", lightcolor=CARD, darkcolor=CARD, relief="solid",
+        borderwidth=1, focusthickness=0, font=f(9),
+    )
+    style.map(
+        "CardDanger.TButton",
+        background=[("pressed", "#fbe9e9"), ("active", DANGER_SOFT), ("disabled", CARD)],
+        foreground=[("disabled", "#d8b4b4")],
+        bordercolor=[("active", "#e5b8b8"), ("disabled", BORDER)],
+    )
 
     # --- 输入
     style.configure(
@@ -174,7 +191,17 @@ def setup(root: tk.Tk) -> ttk.Style:
         lightcolor=BORDER_STRONG, darkcolor=BORDER_STRONG, insertcolor=TEXT,
         padding=(8, 5), relief="solid", borderwidth=1,
     )
-    style.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)])
+    # 置灰（disabled）时给一层浅灰底：搜索页「目录路径」在「全盘/指定盘符」下
+    # 是失效的，只有底色明显变灰，用户才看得出这行当前不生效
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", ACCENT), ("disabled", BORDER)],
+        lightcolor=[("focus", ACCENT), ("disabled", BORDER)],
+        # clam 主题在 disabled 时用的是 background 而不是 fieldbackground，两个都写
+        background=[("disabled", "#f2f4f7")],
+        fieldbackground=[("disabled", "#f2f4f7")],
+        foreground=[("disabled", FAINT)],
+    )
     style.configure(
         "TCombobox", fieldbackground=CARD, background=CARD, foreground=TEXT,
         bordercolor=BORDER_STRONG, lightcolor=BORDER_STRONG, darkcolor=BORDER_STRONG,
