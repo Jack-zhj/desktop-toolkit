@@ -398,7 +398,7 @@ def main() -> int:
     else:
         bad("删除未生效")
 
-    # C 盘整盘 5 秒
+    # C 盘整盘：不限时，必须一直扫到跑完（不再有 5 秒硬截断）
     tab.last = None
     tab.scope_var.set("drive")
     tab.drive_var.set("C:\\")
@@ -407,16 +407,18 @@ def main() -> int:
     tab.content.set("")
     t0 = time.time()
     tab._on_search()
-    hit = wait_until(lambda: tab.last is not None, 20)
+    hit = wait_until(lambda: tab.last is not None, 30)
     wall = time.time() - t0
     if not hit or tab.last is None:
-        bad("整盘搜索 20 秒内没有返回")
+        bad("整盘搜索 30 秒内没有返回")
     else:
         res = tab.last
-        if wall <= 5.5 and res.elapsed <= 5.0:
-            ok(f"C 盘整盘搜索 {wall:.2f}s 返回（扫描 {res.scanned:,} 条目，超时={res.timed_out}）")
+        if res.timed_out:
+            bad(f"整盘搜索仍在掐时间：引擎 {res.elapsed:.2f}s 就标记超时（已取消 5 秒限制）")
+        elif res.scanned < 50000:
+            bad(f"整盘搜索提前收工：只扫了 {res.scanned:,} 个条目")
         else:
-            bad(f"整盘搜索太慢：界面 {wall:.2f}s / 引擎 {res.elapsed:.2f}s")
+            ok(f"C 盘整盘扫完 {res.scanned:,} 个条目，用时 {res.elapsed:.2f}s（引擎 {wall:.2f}s 内返回界面，未截断）")
 
     # ---------------- 下载整理（仅预览）
     print("\n[5] 下载整理")

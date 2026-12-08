@@ -86,8 +86,9 @@ class SearchResult:
     entries: list[Entry] = field(default_factory=list)
     scanned: int = 0
     elapsed: float = 0.0
-    timed_out: bool = False   # 撞到时间预算
+    timed_out: bool = False   # 撞到时间预算（默认不限时，只有显式给预算才会有）
     hit_limit: bool = False   # 撞到结果条数上限
+    cancelled: bool = False   # 用户中途点了「停止」
     roots: list[Path] = field(default_factory=list)
 
     @property

@@ -71,7 +71,9 @@ def command(
     else:
         stub_path = Path(stub) if stub else None
     if stub_path is not None:
-        return f'"{stub_path}"'
+        # 守护进程也带 --silent：开机时若已有实例在跑，第二次启动只会安静退出，
+        # 不会把界面窗口弹出来（守护侧按这个参数决定是否唤醒界面）
+        return f'"{stub_path}" {SILENT_FLAG}'
 
     is_frozen = getattr(sys, "frozen", False) if frozen is None else bool(frozen)
     if is_frozen:

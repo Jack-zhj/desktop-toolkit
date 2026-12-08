@@ -28,7 +28,8 @@ class SearchTab(BaseTab):
     key = "search"
     subtitle = (
         "默认搜 C 盘，也可切到全盘或指定目录。文件名按「片段」匹配：输入 发票 就能找到 "
-        "增值税发票2024.pdf；多个词用空格隔开表示同时包含。 右键可打开目录、重命名、移动、删除。"
+        "增值税发票2024.pdf；多个词用空格隔开表示同时包含。不限时，边扫边出结果；"
+        "右键可打开目录、重命名、移动、删除。"
     )
     cfg_section = "search"
 
@@ -39,6 +40,7 @@ class SearchTab(BaseTab):
         self._paint_at = 0.0
         self._dead = ""
         self._overflow = 0
+        self._hits = 0
         cfg = self.app.config.section(self.cfg_section)
 
         self.page_header()
@@ -116,7 +118,7 @@ class SearchTab(BaseTab):
             act, "包含系统目录（Windows / AppData，扫描更慢）", self.include_sys,
         ).pack(side="left")
         theme.label(
-            act, "留空 = 不按名字过滤；边扫边出结果，可随时停止",
+            act, "留空 = 不按名字过滤；不限时，边扫边出结果，扫完自动收尾",
             bg=theme.CARD, fg=theme.FAINT, size=8,
         ).pack(side="left", padx=(14, 0))
         ttk.Button(act, text="开始搜索", style="Primary.TButton", command=self._on_search).pack(
@@ -227,6 +229,7 @@ class SearchTab(BaseTab):
         self.stop_btn.configure(state="normal")
         self._stream.clear()
         self._overflow = 0
+        self._hits = 0
         self._paint_at = 0.0
         self.table.clear()
         self.status("搜索中…（可随时点停止，结果边扫边出）")
@@ -257,12 +260,15 @@ class SearchTab(BaseTab):
                      elapsed: float = 0, hits=None) -> None:
         """扫描线程每批命中都会推过来；限流刷表，避免边扫边卡界面。"""
         if hits:
+            self._hits += len(hits)
             self._stream.extend(hits)
         now = time.perf_counter()
         if self._stream and now - self._paint_at >= 0.2:
             self._flush_stream()
-        found = len(self._stream)
-        self.app.set_progress(None, f"已扫描 {done:,} 个条目 · 命中 {found:,} · {elapsed:.0f}s")
+        rate = f" · {done / elapsed / 1000:.0f}k/s" if elapsed > 0.4 and done else ""
+        self.app.set_progress(
+            None, f"已扫描 {done:,} 个条目 · 命中 {self._hits:,} · 用时 {elapsed:.1f}s{rate}"
+        )
 
     def _save_cfg(self) -> None:
         cfg = self.app.config
@@ -296,6 +302,7 @@ class SearchTab(BaseTab):
         self.stop_btn.configure(state="disabled")
         self.last = result
         self._stream.clear()
+        self._hits = len(result.entries)
         self.results = list(result.entries)
         self._render(result.entries)
         total = sum(e.size for e in result.entries)
@@ -307,10 +314,13 @@ class SearchTab(BaseTab):
         if getattr(self, "_dead", ""):
             parts.append(f"跳过无法访问的盘：{self._dead}")
         self.summary.configure(text=" · ".join(parts))
+        head = "已停止" if result.cancelled else "搜索完成"
         if result.hit_limit:
-            self.status(f"搜索完成：命中已达上限 {len(result.entries)} 个，用时 {result.elapsed:.2f}s")
+            tail = f"命中已达上限 {len(result.entries)} 个 · 用时 {result.elapsed:.2f}s"
         else:
-            self.status(f"搜索完成：共扫描 {result.scanned:,} 个条目，命中 {len(result.entries)} 个，用时 {result.elapsed:.2f}s")
+            tail = f"命中 {len(result.entries)} 个 · 扫了 {result.scanned:,} 个条目 · 用时 {result.elapsed:.2f}s（不限时）"
+        self.app.set_progress(None, "")
+        self.status(f"{head}：{tail}")
 
     def _row(self, e: Entry) -> Row:
         return Row(

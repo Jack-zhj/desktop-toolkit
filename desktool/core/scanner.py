@@ -1,22 +1,21 @@
-"""扫描与搜索 —— os.scandir + 线程池，替代原先单线程逐条 stat。
+"""扫描与搜索 —— os.scandir + 工作线程直接互相喂目录，替代原先单线程逐条 stat。
 
-原版问题：全盘扫描单线程、静默在 5 万文件处截断、没有取消机制。
-本版：
-- 目录批次并行 + 编译期匹配，边扫边把命中流式抛给界面（不用等扫完）；
+本版要点：
+- 目录队列由工作线程自己追加，不过主线程中转，省掉「每个目录一个 Future」的开销；
+- 编译期匹配 + 命中流式抛给界面（不用等扫完），可随时停止；
+- **默认完全不限时**：扫完为止，只有调用方显式给 budget_sec>0 才按墙钟截断；
 - 常用目录（桌面/文档/下载…）优先入队，前一两秒就能看到相关结果；
-- 默认不设时间上限，由界面「停止」按钮取消；budget_sec>0 时才做墙钟截断；
 - 跳过 junction 防环，卡住的网络盘不会拖死整次搜索。
 """
 from __future__ import annotations
 
 import fnmatch
 import os
+import queue
 import re
 import threading
 import time
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 
 from ..log import get
@@ -185,22 +184,28 @@ def compile_matcher(patterns: str):
     return match
 
 
-def _skip_dir(name_low: str, path_low: str, *, skip_system: bool = True) -> bool:
+def _skip_dir(name_low: str, parent_low: str, *, skip_system: bool = True) -> bool:
+    """是否跳过这个子目录。
+
+    所有 fragment 都含 "appdata"，所以先用一次子串判断挡掉绝大多数目录，
+    省去每个目录都拼完整路径再逐条 any() 的开销。
+    """
     if name_low in SEARCH_SKIP_ALWAYS:
         return True
-    if any(frag in path_low for frag in SEARCH_SKIP_FRAGMENTS):
+    if skip_system and name_low in SEARCH_SKIP_SYSTEM:
         return True
-    if skip_system:
-        if name_low in SEARCH_SKIP_SYSTEM:
+    if "appdata" in name_low or "appdata" in parent_low:
+        full = parent_low + "\\" + name_low
+        if any(frag in full for frag in SEARCH_SKIP_FRAGMENTS):
             return True
-        if any(frag in path_low for frag in SEARCH_SKIP_FRAGMENTS_SYSTEM):
+        if skip_system and any(frag in full for frag in SEARCH_SKIP_FRAGMENTS_SYSTEM):
             return True
     return False
 
 
-# ------------------------------------------------------------------ 搜索
 def _scan_dir(
     dirpath: str,
+    dir_low: str,
     match,
     *,
     skip_system: bool,
@@ -211,7 +216,14 @@ def _scan_dir(
     content: str,
     deadline: float | None,
 ) -> tuple[list[Entry], list[str], int]:
-    """扫描单个目录（工作线程内执行）。返回 (命中, 子目录, 扫描条目数)。"""
+    """扫描单个目录（工作线程内执行）。返回 (命中, 子目录, 扫描条目数)。
+
+    热路径上的取舍：
+    - 名字只 lower 一次，通配符/片段匹配都基于它；
+    - Windows 的 scandir 条目自带 stat 缓存，``e.stat()`` 不再多一次系统调用，
+      所以只有真命中才取它；
+    - 不做 per-entry 路径拼接，只有需要判断 appdata 片段时才拼。
+    """
     found: list[Entry] = []
     subdirs: list[str] = []
     scanned = 0
@@ -219,17 +231,22 @@ def _scan_dir(
         it = os.scandir(dirpath)
     except OSError:
         return found, subdirs, 0
+    tick = 0
     with it:
         for e in it:
             scanned += 1
-            if scanned % 512 == 0 and deadline and time.perf_counter() > deadline:
-                break
+            if deadline:
+                tick += 1
+                if tick >= 512:
+                    tick = 0
+                    if time.perf_counter() > deadline:
+                        break
             try:
                 if e.is_dir(follow_symlinks=False):
                     if _is_link(e):
                         continue
                     low = e.name.lower()
-                    if _skip_dir(low, e.path.lower(), skip_system=skip_system):
+                    if _skip_dir(low, dir_low, skip_system=skip_system):
                         continue
                     if include_dirs and match(low):
                         st = e.stat(follow_symlinks=False)
@@ -250,7 +267,7 @@ def _scan_dir(
                 if content:
                     if st.st_size > 4 * 1024 * 1024:
                         continue
-                    if not _contains(Path(e.path), content):
+                    if not _contains(e.path, content):
                         continue
                 found.append(Entry(Path(e.path), st.st_size, False, 1, st.st_mtime))
             except OSError:
@@ -323,12 +340,17 @@ def search_files(
     should_stop=None,
     content: str = "",
     on_batch=None,
+    workers: int = 0,
 ) -> SearchResult:
-    """按通配符搜索文件，边扫边把命中通过 on_batch 抛给界面。
+    """按文件名/关键词搜索，边扫边把命中通过 on_batch 抛给界面。
 
-    roots 非空时优先（全盘 = 多个盘根）。budget_sec<=0（默认）表示不限时，
-    由调用方通过 should_stop 取消；给了正数才按墙钟截断。
-    on_batch(found: list[Entry]) 在扫描线程里被调用，界面拿到后自己排队刷新。
+    roots 非空时优先（全盘 = 多个盘根）。
+    **budget_sec<=0（默认）表示不限时**，一直扫到目录队列清空为止，
+    用户点「停止」时由 should_stop 立刻结束；只有显式给正数才按墙钟截断。
+
+    调度方式：工作线程扫完一个目录后，自己把子目录塞回队列并继续拿下一个，
+    主线程只负责收结果、刷界面。比「主线程派发 + 每目录一个 Future」
+    少一层往返，目录越碎（源码树、缓存目录）越明显。
     """
     t0 = time.perf_counter()
     deadline = t0 + budget_sec if budget_sec and budget_sec > 0 else None
@@ -346,96 +368,106 @@ def search_files(
         result.elapsed = time.perf_counter() - t0
         return result
 
-    frontier: deque[str] = deque(_seed_dirs(start, priority=True))
-    visited: set[str] = {os.path.normcase(s) for s in frontier}
-    stop_all = False
-    last_report = 0.0
-    workers = min(24, max(6, (os.cpu_count() or 4) * 3))
+    n_workers = workers or min(32, max(8, (os.cpu_count() or 4) * 4))
+    tasks: queue.SimpleQueue = queue.SimpleQueue()
+    cond = threading.Condition()
+    state = {"pending": 0, "scanned": 0}     # 已入队但未扫完的目录数 / 已看过的条目数
+    buf: list[Entry] = []                    # 待交给界面的新命中
+    seeds = _seed_dirs(start, priority=True)
+    seen: set[str] = {os.path.normcase(s) for s in seeds}
+    stop_flag = threading.Event()
 
-    # 不走 with：撞到预算/取消时必须以 wait=False 收尾，否则会等卡住的网络盘任务
-    ex = ThreadPoolExecutor(max_workers=workers)
+    for seed in seeds:
+        tasks.put(seed)
+        state["pending"] += 1
+
+    def worker() -> None:
+        while True:
+            try:
+                d = tasks.get(timeout=0.2)
+            except queue.Empty:
+                if stop_flag.is_set() or state["pending"] <= 0:
+                    return
+                continue
+            if d is None or stop_flag.is_set():
+                return
+            try:
+                files, dirs, cnt = _scan_dir(
+                    d, d.lower(), match,
+                    skip_system=skip_system, include_dirs=include_dirs,
+                    min_size=min_size, max_size=max_size, cutoff=cutoff,
+                    content=content, deadline=deadline,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("目录扫描失败 %s: %s", d, exc)
+                files, dirs, cnt = [], [], 0
+            with cond:
+                state["pending"] -= 1
+                state["scanned"] += cnt
+                if files:
+                    buf.extend(files)
+                for sub in dirs:
+                    k = os.path.normcase(sub)
+                    if k not in seen:
+                        seen.add(k)
+                        state["pending"] += 1
+                        tasks.put(sub)
+                cond.notify()
+
+    pool = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+    for th in pool:
+        th.start()
+
+    cancelled = False
+    last_report = 0.0
     try:
-        while frontier:
+        while True:
             if should_stop and should_stop():
+                cancelled = True
                 break
             now = time.perf_counter()
             if deadline and now > deadline:
                 result.timed_out = True
                 break
 
-            batch = [frontier.popleft() for _ in range(min(len(frontier), 512))]
-            futs = [
-                ex.submit(
-                    _scan_dir, d, match,
-                    skip_system=skip_system, include_dirs=include_dirs,
-                    min_size=min_size, max_size=max_size, cutoff=cutoff,
-                    content=content, deadline=deadline,
-                )
-                for d in batch
-            ]
-            # 没预算时也给一批留 20 秒容错：真有盘卡死就丢掉这几个目录继续推进
-            wait_for = None if deadline is None else max(0.02, deadline - time.perf_counter())
-            if wait_for is None:
-                wait_for = 20.0
-            fresh: list[Entry] = []
-            consumed: set[int] = set()
+            with cond:
+                if not buf and state["pending"] > 0:
+                    cond.wait(0.05)
+                fresh, buf[:] = buf[:], []
+                pending = state["pending"]
+                result.scanned = state["scanned"]
 
-            def consume(fut) -> None:
-                nonlocal stop_all
-                if id(fut) in consumed:
-                    return
-                consumed.add(id(fut))
-                try:
-                    files, dirs, cnt = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("目录扫描失败: %s", exc)
-                    return
-                result.scanned += cnt
-                for e in files:
-                    result.entries.append(e)
-                    fresh.append(e)
-                for d in dirs:
-                    k = os.path.normcase(d)
-                    if k not in visited:
-                        visited.add(k)
-                        frontier.append(d)
+            if fresh:
+                result.entries.extend(fresh)
+                # 超上限不再提前收工，只留「最新修改的 limit 个」：
+                # 整盘搜 *.docx 不会被随便 500 个旧文件占满名额。
+                if len(result.entries) > limit:
+                    result.hit_limit = True
+                    if len(result.entries) > limit * 2:
+                        result.entries.sort(key=lambda e: e.mtime, reverse=True)
+                        del result.entries[limit:]
+                if on_batch:
+                    on_batch(fresh)      # 交给界面排队刷新，界面自己限流
 
-            try:
-                for fut in as_completed(futs, timeout=wait_for):
-                    consume(fut)
-            except FuturesTimeout:
-                # 有目录卡住（网络盘/休眠盘）：把已完成的收下，其余放弃，继续推进
-                for fut in futs:
-                    if fut.done():
-                        consume(fut)
-                    else:
-                        fut.cancel()
-
-            # 结果超上限不再提前收工，而是只留「最新的 limit 个」：整盘搜 *.docx
-            # 也不会被随便 500 个旧文件占满名额。
-            if len(result.entries) > limit:
-                result.hit_limit = True
-                if len(result.entries) > limit * 2:
-                    result.entries.sort(key=lambda e: e.mtime, reverse=True)
-                    del result.entries[limit:]
-
-            if fresh and on_batch:
-                on_batch(fresh)
-            if stop_all:
-                break
-            if deadline and time.perf_counter() > deadline:
-                result.timed_out = True
+            if pending <= 0:
                 break
             if on_progress and now - last_report > 0.15:
                 last_report = now
                 on_progress(
-                    done=result.scanned, total=0,
-                    current=batch[-1] if batch else "",
-                    elapsed=round(time.perf_counter() - t0, 2),
+                    done=result.scanned, total=0, current="",
+                    elapsed=round(now - t0, 2),
                 )
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        # 先立停止旗，工作线程拿到下一个目录时会直接退出；再用一个总预算收尾，
+        # 避免「每个线程各等 0.2 秒」把取消拖成好几秒。
+        stop_flag.set()
+        for _ in pool:
+            tasks.put(None)              # 让阻塞在 get 上的线程立刻醒来
+        deadline_join = time.perf_counter() + 0.3
+        for th in pool:
+            th.join(timeout=max(0.01, deadline_join - time.perf_counter()))
 
+    result.cancelled = cancelled
     result.entries.sort(key=lambda e: (e.mtime, e.path.name.lower()), reverse=True)
     del result.entries[limit:]
     result.elapsed = time.perf_counter() - t0
@@ -451,7 +483,7 @@ def _is_dir(p: Path) -> bool:
         return False
 
 
-def _contains(path: Path, needle: str) -> bool:
+def _contains(path: Path | str, needle: str) -> bool:
     try:
         with open(path, "rb") as f:
             chunk = f.read(4 * 1024 * 1024)

@@ -132,7 +132,7 @@ def _launch_stub() -> int:
         get("main").error("缺少托盘守护程序（桌面小工具_托盘.exe），无法静默驻留")
         return 1
     try:
-        subprocess.Popen([str(stub)], cwd=str(stub.parent), close_fds=True)
+        subprocess.Popen([str(stub), "--silent"], cwd=str(stub.parent), close_fds=True)
     except OSError as exc:
         get("main").error("启动托盘守护失败：%s", exc)
         return 1
@@ -152,7 +152,7 @@ def _ensure_stub() -> None:
         get("main").warning("未找到托盘守护程序，界面关闭后将不再驻留")
         return
     try:
-        subprocess.Popen([str(stub)], cwd=str(stub.parent), close_fds=True)
+        subprocess.Popen([str(stub), "--silent"], cwd=str(stub.parent), close_fds=True)
     except OSError as exc:
         get("main").warning("启动托盘守护失败：%s", exc)
 

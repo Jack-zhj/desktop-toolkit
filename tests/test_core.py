@@ -549,13 +549,13 @@ def test_crypto_vault_no_rescue_key():
 
 
 def test_autostart_command():
-    """自启优先指向托盘守护；没有守护时退回「界面进程 + --silent」。"""
+    """自启优先指向托盘守护（守护也带 --silent，重复启动不弹窗）。"""
     from desktool.services import autostart
 
     from pathlib import Path as _P
 
     stub = autostart.command(stub="C:/app/桌面小工具_托盘.exe")
-    assert stub == f'"{_P("C:/app/桌面小工具_托盘.exe")}"', stub
+    assert stub == f'"{_P("C:/app/桌面小工具_托盘.exe")}" --silent', stub
 
     frozen = autostart.command(frozen=True, exe="C:/app/桌面小工具.exe", stub=None)
     assert frozen == f'"{_P("C:/app/桌面小工具.exe")}" --silent', frozen

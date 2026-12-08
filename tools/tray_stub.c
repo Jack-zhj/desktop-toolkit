@@ -41,6 +41,8 @@ static UINT g_taskbar_created = 0;
 static wchar_t g_dir[MAX_PATH];
 static wchar_t g_stub[MAX_PATH];
 static wchar_t g_gui[MAX_PATH];
+/* 带 --silent/--autostart 启动表示「只是来驻留的」，第二次启动也不能弹窗 */
+static BOOL g_silent = FALSE;
 
 /* ---------------------------------------------------------------- 路径 */
 static void dir_of_self(void) {
@@ -83,8 +85,8 @@ static void autostart_set(BOOL on) {
     if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL,
                         &key, NULL) == ERROR_SUCCESS) {
         if (on) {
-            wchar_t value[MAX_PATH + 8];
-            _snwprintf(value, MAX_PATH + 8, L"\"%s\"", g_stub);
+            wchar_t value[MAX_PATH + 16];
+            _snwprintf(value, MAX_PATH + 16, L"\"%s\" --silent", g_stub);
             RegSetValueExW(key, VALUE_NAME, 0, REG_SZ, (const BYTE *)value,
                            (DWORD)((wcslen(value) + 1) * sizeof(wchar_t)));
         } else {
@@ -235,10 +237,16 @@ static BOOL create_window(void) {
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     (void)inst; (void)prev; (void)cmdline; (void)show;
 
+    const wchar_t *argv = GetCommandLineW();
+    if (wcsstr(argv, L"--silent") || wcsstr(argv, L"--tray") ||
+        wcsstr(argv, L"--autostart")) {
+        g_silent = TRUE;
+    }
+
     HANDLE mutex = CreateMutexW(NULL, TRUE, TRAY_MUTEX);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        /* 已有守护进程：把界面叫出来即可，自己直接退出 */
-        show_window();
+        /* 已有守护进程：用户双击时才把界面叫出来；静默启动直接退出，绝不弹窗 */
+        if (!g_silent) show_window();
         CloseHandle(mutex);
         return 0;
     }
