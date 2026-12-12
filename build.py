@@ -97,6 +97,7 @@ def main() -> int:
             print(f"  主程序 {exe.stat().st_size / 1024**2:.1f} MB / 整目录 {total / 1024**2:.1f} MB")
             print("  分发时整个目录一起打包；做安装包可用 NSIS / Inno Setup。")
     print("自检：在产物目录执行 `桌面小工具.exe --selftest` 会写 _selftest.txt")
+    print("对外分发：python tools/make_dist.py（安装包 + 便携 zip + SHA256，别直传单文件 exe）")
     return 0
 
 

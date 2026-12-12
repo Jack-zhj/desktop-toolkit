@@ -66,7 +66,8 @@ python run.py                        # 开发运行
 
 ```bash
 python build.py              # 目录版 → dist/桌面小工具/，启动快，推荐日常使用
-python build.py --onefile    # 单文件 → dist/桌面小工具_单文件.exe，便于分发
+python build.py --onefile    # 单文件 → dist/桌面小工具_单文件.exe，本机自用/压缩包传输
+python tools/make_dist.py    # 分发三件套：NSIS 安装包 + 便携 zip + SHA256SUMS.txt
 python tools/build_stub.py   # 重编托盘守护（需要 zig，仓库已带编译好的 exe）
 python tools/make_icon.py    # 重新生成图标 assets/app.ico / app.png
 ```
@@ -89,6 +90,39 @@ dist\桌面小工具\桌面小工具.exe --selftest
 |---|---|---|
 | 目录版 `桌面小工具.exe` | 5.3 MB（整目录 33.5 MB） | 窗口就绪 ~160 ms |
 | 单文件 `桌面小工具_单文件.exe` | 16.5 MB | 约 2 s（含自解压） |
+
+### 分发到别的电脑
+
+```bash
+python build.py              # 1. 先出目录版
+python tools/make_dist.py    # 2. 出安装包 + 便携 zip + SHA256SUMS.txt
+```
+
+| 产物 | 用法 |
+|---|---|
+| `桌面小工具_安装包_v2.0.0.exe`（13 MB） | NSIS 安装程序，装到 `%LOCALAPPDATA%\Programs\桌面小工具`，免 UAC；带桌面/开始菜单快捷方式、卸载入口 |
+| `桌面小工具_v2.0.0_便携版.zip`（16.7 MB） | 解压即用，内含《使用说明.txt》 |
+| `SHA256SUMS.txt` | 对方机器上 `Get-FileHash <文件> -Algorithm SHA256` 比对 |
+
+**别直接把单文件 exe 往外传。** 它靠 exe 末尾 88 字节的 PKG 坐标自解压，经过聊天工具改名/截断、
+网盘只下了一部分（Windows 11 桌面/文档被 OneDrive 接管时尤其常见）、或者安全软件给 exe 追加签名
+之后，这个坐标就没了，启动直接弹：
+
+```
+Could not load PyInstaller's embedded PKG archive from the executable
+```
+
+目录版的主程序不依赖尾部数据（DLL 都在 `_internal` 里），同样的传输问题也能正常启动；
+再套一层 zip 还能顺带保住目录结构、避开「只传 exe」的损耗。所以对外只推安装包与便携 zip，
+单文件版留给本机自用。
+
+排查已有故障时先比大小（源文件 17,497,709 字节）：
+
+```powershell
+Get-FileHash .\桌面小工具_单文件.exe -Algorithm SHA256   # 应与 SHA256SUMS.txt 一致
+```
+
+大小或哈希对不上就是文件在传输途中被改了，重新传 zip 即可，不用查代码。
 
 ---
 
